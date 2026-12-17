@@ -1,0 +1,18 @@
+# DSH iOS launch overlay, passed by dsh-serve as `--patch`. Launch overlays are
+# composed after the profile and home layers and are never edited by the
+# settings UI or the plugin manager, so what is set here always wins.
+#
+# The host bridge plugin exposes the DSH app's iOS capabilities as dsh tools.
+# It registers nothing when DSH_HOST_BRIDGE_URL/_TOKEN are absent, so the same
+# guest image still runs outside the app (CLI emulator, tests).
+- insert:
+    - id: host-bridge
+      name: /usr/local/lib/dsh-plugins/dsh-host-bridge/index.js
+# The guest kernel (iSH) has neither Landlock nor bubblewrap, so dsh's
+# per-command sandbox would fail closed (SANDBOX_UNAVAILABLE). The whole guest
+# already runs inside the iOS app sandbox; force the policy here so a profile
+# edit cannot switch it back to a mode the guest cannot provide.
+- id: sandbox-policy
+  config:
+    mode: danger-full-access
+    workspaceRoot: !!js process.env.DSH_WORKSPACE ?? process.cwd()

@@ -1,14 +1,8 @@
-# DSH iOS profile layer, applied after dsh-base and dsh-web-app.
+# DSH iOS profile seed, applied after dsh-base and dsh-web-app.
 #
-# The whole Linux guest already runs inside the iOS app's sandbox, and the
-# guest kernel has neither Landlock nor bubblewrap, so dsh's per-command
-# sandbox would fail closed (SANDBOX_UNAVAILABLE). Tools therefore run
-# unconfined *inside the guest*; the user-facing choice is only whether
-# risky tool calls ask for approval.
-- id: sandbox-policy
-  config:
-    mode: danger-full-access
-    workspaceRoot: !!js process.env.DSH_WORKSPACE ?? process.cwd()
+# Written once into ~/.dsh/profiles/web on first boot and then left alone:
+# the plugin manager records plugin enable/disable in this file, so it must
+# survive restarts. The sandbox mode itself is forced by the home layer.
 - id: permission
   config:
     defaultPreset: guest-ask

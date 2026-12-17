@@ -292,7 +292,7 @@
 		8BB5F98EA25193DADE0552D7 /* DSHTestHTTPServer.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = DSHTestHTTPServer.m; sourceTree = "<group>"; };
 		8C56AD7CA395B458541B0204 /* DSHDeviceCapability.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = DSHDeviceCapability.m; sourceTree = "<group>"; };
 		8DBF761589E69D4C06A2039F /* DSHHarness.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = DSHHarness.m; sourceTree = "<group>"; };
-		8EFDD3153344302B070D40F1 /* home.patch.yml */ = {isa = PBXFileReference; includeInIndex = 1; path = home.patch.yml; sourceTree = "<group>"; };
+		8EFDD3153344302B070D40F1 /* ios.patch.yml */ = {isa = PBXFileReference; includeInIndex = 1; path = ios.patch.yml; sourceTree = "<group>"; };
 		8FE87C67F1631DE28894A046 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; includeInIndex = 1; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		9648290178AB9E96B54D82D3 /* DSHRootViewController.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = DSHRootViewController.h; sourceTree = "<group>"; };
 		9668660F1F1E540AC51FC94C /* DSHLocationCapability.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = DSHLocationCapability.m; sourceTree = "<group>"; };
@@ -847,7 +847,7 @@
 			isa = PBXGroup;
 			children = (
 				F05CE6C641C379C179D74177 /* cordis.patch.yml */,
-				8EFDD3153344302B070D40F1 /* home.patch.yml */,
+				8EFDD3153344302B070D40F1 /* ios.patch.yml */,
 			);
 			name = dsh;
 			path = dsh;

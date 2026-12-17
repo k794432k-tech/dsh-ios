@@ -1,0 +1,143 @@
+# Build an unsigned DSH .ipa on GitHub Actions (no Mac needed).
+#
+#   1. iSH-ARM64 CLI + fakefsify (meson/ninja/lld)
+#   2. Guest image build/root.tar.gz: Alpine 3.23 + Node 24 + dsh 0.3 + pnpm,
+#      assembled inside the emulator (this also smoke-tests node/dsh boot)
+#   3. xcodebuild without signing → Payload/DSH.app → DSH-unsigned.ipa
+#
+# Sign it when installing (全能签, Sideloadly, AltStore, …).
+# Run from the Actions tab, or push a tag like v1.1.0 to publish a Release.
+
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      dsh_version:
+        description: "@deepseek-ai/dsh version for the guest image"
+        type: string
+        default: 0.3.0-rc.4
+      release_tag:
+        description: "Publish a GitHub Release with this tag (e.g. v1.1.0). Leave empty to only build."
+        type: string
+        default: ""
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      DSH_VERSION: ${{ inputs.dsh_version || '0.3.0-rc.4' }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      DERIVED_DATA: ${{ github.workspace }}/build/DerivedData
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Restore executable bits
+        run: |
+          chmod +x scripts/*.sh scripts/*.rb rootfs/overlay/usr/local/bin/* 2>/dev/null || true
+          find ish-arm64 -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
+
+      - name: Select newest Xcode
+        run: |
+          set -euo pipefail
+          XCODE=$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -n 1)
+          [ -n "$XCODE" ] || XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          brew install meson ninja lld
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm 2>/dev/null)/bin" >> "$GITHUB_PATH" || true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Cache Alpine minirootfs
+        uses: actions/cache@v4
+        with:
+          path: build/rootfs-work/alpine-minirootfs-*.tar.gz
+          key: alpine-3.23-aarch64
+
+      - name: Build iSH-ARM64 CLI (emulator + fakefsify)
+        run: |
+          set -euo pipefail
+          command -v ld.lld
+          make emulator
+
+      - name: Build guest image (Alpine + Node 24 + dsh + pnpm)
+        run: |
+          set -euo pipefail
+          scripts/build-rootfs.sh
+          ls -lh build/root.tar.gz
+
+      - name: Build app (unsigned)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project DSH.xcodeproj -scheme DSH -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DERIVED_DATA" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            DSH_DEVELOPMENT_TEAM="" \
+            build | tee build/xcodebuild.log | grep -E '^(\*\*|error:|.*: error:|warning: .*entitlement)' || true
+          test "${PIPESTATUS[0]}" -eq 0 || { tail -n 200 build/xcodebuild.log; exit 1; }
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP=$(find "$DERIVED_DATA/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -n 1)
+          [ -d "$APP" ] || { echo "::error::no .app produced"; exit 1; }
+          ls -lh "$APP/root.tar.gz"
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          (cd build/ipa && zip -qry ../DSH-unsigned.ipa Payload)
+          ls -lh build/DSH-unsigned.ipa
+          shasum -a 256 build/DSH-unsigned.ipa | tee build/DSH-unsigned.ipa.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DSH-unsigned-ipa
+          path: |
+            build/DSH-unsigned.ipa
+            build/DSH-unsigned.ipa.sha256
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: build/*.log
+          if-no-files-found: ignore
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: DSH iOS ${{ inputs.release_tag || github.ref_name }} (dsh ${{ env.DSH_VERSION }})
+          body: |
+            Unsigned IPA. Sign it when installing (全能签 / Sideloadly / AltStore).
+            Guest: Alpine 3.23 · Node 24 · @deepseek-ai/dsh ${{ env.DSH_VERSION }} · pnpm (plugin manager).
+          files: |
+            build/DSH-unsigned.ipa
+            build/DSH-unsigned.ipa.sha256

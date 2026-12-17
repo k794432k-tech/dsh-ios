@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the guest root filesystem bundled into the DSH iOS app:
-#   Alpine 3.21 (aarch64) + Node.js 22 + @deepseek-ai/dsh (+ rebuilt node-pty)
+#   Alpine 3.23 (aarch64) + Node.js 24 + @deepseek-ai/dsh 0.3 + pnpm (+ rebuilt node-pty)
 #
 # Everything guest-side runs inside the iSH-ARM64 CLI emulator on macOS, so the
 # result is byte-for-byte what the app boots. Output: build/root.tar.gz
@@ -15,11 +15,14 @@ ISH_BUILD="${ISH_BUILD:-$ISH_SRC/build-arm64-release}"
 WORK="${WORK:-$ROOT/build/rootfs-work}"
 OUT="${OUT:-$ROOT/build/root.tar.gz}"
 
-ALPINE_VER=3.21
-ALPINE_TARBALL="alpine-minirootfs-${ALPINE_VER}.0-aarch64.tar.gz"
+# dsh 0.3 needs Node ^24.22.3; Alpine 3.23 main ships nodejs 24.22.x.
+ALPINE_VER="${ALPINE_VER:-3.23}"
+ALPINE_POINT="${ALPINE_POINT:-${ALPINE_VER}.0}"
+ALPINE_TARBALL="alpine-minirootfs-${ALPINE_POINT}-aarch64.tar.gz"
 ALPINE_URL="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER}/releases/aarch64/${ALPINE_TARBALL}"
 # Pinned dsh release; bump together with package-lock.json under rootfs/staging.
-DSH_VERSION="${DSH_VERSION:-0.1.0-rc.7}"
+DSH_VERSION="${DSH_VERSION:-0.3.0-rc.4}"
+PNPM_VERSION="${PNPM_VERSION:-10}"
 
 log() { printf '\033[1;34m==> %s\033[0m\n' "$*"; }
 die() { printf '\033[1;31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
@@ -65,6 +68,8 @@ echo "nameserver 1.1.1.1" >> /etc/resolv.conf
 apk update >/dev/null
 apk add --no-progress nodejs npm nodejs-dev python3 make g++ bash git curl openssh-client ca-certificates 2>&1 | tail -1
 node -v; npm -v
+# dsh needs Node ^24.22.3 || >=26.13.1
+node -e 'const [a,b,c]=process.versions.node.split(".").map(Number); const ok=(a===24&&(b>22||(b===22&&c>=3)))||a>26||(a===26&&(b>13||(b===13&&c>=1))); if(!ok){console.error("guest node too old: "+process.version); process.exit(1)}'
 EOF
 
 log "Guest phase 2: install node_modules + polyfills + overlay"
@@ -104,16 +109,24 @@ npx --yes node-gyp rebuild --nodedir=/usr 2>&1 | tail -1
 test -f build/Release/pty.node
 # Pre-create the web profile so first launch on device does no scaffolding,
 # then drop in our patch layer.
-node --expose-internals /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --profile web --dump-config >/dev/null
+node --expose-internals /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --profile web --patch /usr/local/share/dsh/ios.patch.yml --dump-config >/dev/null
 install -m 0644 /usr/local/share/dsh/cordis.patch.yml /root/.dsh/profiles/web/cordis.patch.yml
-# Home-level layer: applies to every profile (see rootfs/overlay/.../home.patch.yml).
-install -m 0644 /usr/local/share/dsh/home.patch.yml /root/.dsh/cordis.patch.yml
+# Seeded once: plugin enable/disable from the plugin manager is written to this
+# file, so dsh-serve must not overwrite it on later launches.
+touch /root/.dsh/profiles/web/.dsh-ios-seeded
+# Forced iOS settings are a launch overlay (ios.patch.yml, passed by
+# dsh-serve); the home patch is left to the user.
+touch /root/.dsh/.dsh-ios-home-migrated
 mkdir -p /root/workspace
+# pnpm: dsh's plugin manager installs plugins with it (pluginManager.pnpmCommand).
+npm install -g --no-audit --no-fund pnpm@${PNPM_VERSION} 2>&1 | tail -1
+ln -sf ../lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm
+pnpm --version
 # Slim down: build tooling is only needed for node-pty.
 apk del --no-progress nodejs-dev python3 make g++ >/dev/null 2>&1 || true
 apk add --no-progress libstdc++ libgcc >/dev/null
-rm -rf /root/.npm /root/.cache /var/cache/apk/* /tmp/* /usr/local/lib/node_modules/node-pty/build/Release/obj.target
-echo "guest node: \$(node -v), dsh: \$(dsh --version)"
+rm -rf /root/.npm /root/.cache /root/.local/share/pnpm/store /var/cache/apk/* /tmp/* /usr/local/lib/node_modules/node-pty/build/Release/obj.target
+echo "guest node: \$(node -v), dsh: \$(node --expose-internals /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --version), pnpm: \$(pnpm --version)"
 du -sh /usr/local/lib/node_modules /usr/lib/node_modules 2>/dev/null
 EOF
 
