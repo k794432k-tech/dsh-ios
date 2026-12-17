@@ -4,6 +4,7 @@
 //
 
 #import "DSHRootViewController.h"
+#import "DSHAppDelegate.h"
 #import "DSHHarness.h"
 #import "DSHBootCoordinator.h"
 #import "DSHLogViewController.h"
@@ -205,9 +206,18 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
         NSURL *url = DSHHarness.shared.entryURL ?: DSHHarness.shared.baseURL;
         if (url) [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
     }];
+    UIAction *keepAlive = [UIAction actionWithTitle:@"后台保持运行" image:[UIImage systemImageNamed:@"bolt.horizontal.circle"] identifier:@"dsh.keepalive" handler:^(UIAction *a) {
+        BOOL on = !DSHKeepAliveIsEnabled();
+        [NSUserDefaults.standardUserDefaults setBool:on forKey:DSHKeepAliveEnabledKey];
+        DSHKeepAliveApplyPreference();
+        if ([a.sender isKindOfClass:UIButton.class])
+            ((UIButton *) a.sender).menu = [weakSelf buildMenu];
+    }];
+    keepAlive.state = DSHKeepAliveIsEnabled() ? UIMenuElementStateOn : UIMenuElementStateOff;
+    keepAlive.discoverabilityTitle = @"切到后台时服务不中断（静音音频保活，会多耗电）";
     UIAction *about = [UIAction actionWithTitle:@"关于 DSH" image:[UIImage systemImageNamed:@"info.circle"] identifier:@"dsh.about" handler:^(UIAction *a) { [weakSelf presentAbout]; }];
     NSMutableArray<UIMenuElement *> *children = [NSMutableArray arrayWithObjects:reload, terminal, nil];
-    [children addObjectsFromArray:@[capabilities, activity, log, [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[safari, restart, repair]], about]];
+    [children addObjectsFromArray:@[capabilities, activity, log, [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[keepAlive, safari, restart, repair]], about]];
     return [UIMenu menuWithChildren:children];
 }
 
