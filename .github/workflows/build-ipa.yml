@@ -1,9 +1,11 @@
 # Build an unsigned DSH .ipa on GitHub Actions (no Mac needed).
 #
-#   1. iSH-ARM64 CLI + fakefsify (meson/ninja/lld)
-#   2. Guest image build/root.tar.gz: Alpine 3.23 + Node 24 + dsh 0.3 + pnpm,
-#      assembled inside the emulator (this also smoke-tests node/dsh boot)
-#   3. xcodebuild without signing → Payload/DSH.app → DSH-unsigned.ipa
+#   rootfs  (ubuntu-24.04-arm): guest image build/root.tar.gz — Alpine 3.23 +
+#           Node 24 + dsh 0.3 + pnpm, assembled in an arm64 Alpine container
+#   ipa     (macOS, Intel by default): xcodebuild without signing → DSH-unsigned.ipa
+#
+# GitHub's arm64 macOS runners are often out of capacity; neither job needs
+# one. Pick "macos-15"/"macos-26" (Apple Silicon) only when they are free.
 #
 # Sign it when installing (全能签, Sideloadly, AltStore, …).
 # Run from the Actions tab, or push a tag like v1.1.0 to publish a Release.
@@ -20,8 +22,8 @@ on:
       runner:
         description: "macOS runner image (try another one if the job sits in the queue)"
         type: choice
-        options: [macos-15, macos-26]
-        default: macos-15
+        options: [macos-15-intel, macos-15, macos-26]
+        default: macos-15-intel
       release_tag:
         description: "Publish a GitHub Release with this tag (e.g. v1.1.0). Leave empty to only build."
         type: string
@@ -37,9 +39,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
-    timeout-minutes: 180
+  rootfs:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      DSH_VERSION: ${{ inputs.dsh_version || '0.3.0-rc.4' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Build guest image in an arm64 Alpine container
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.sh rootfs/overlay/usr/local/bin/*
+          scripts/build-rootfs-docker.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-tar-gz
+          path: |
+            build/root.tar.gz
+            build/root.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  ipa:
+    needs: rootfs
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 120
     env:
       DSH_VERSION: ${{ inputs.dsh_version || '0.3.0-rc.4' }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -56,9 +83,15 @@ jobs:
           chmod +x scripts/*.sh scripts/*.rb rootfs/overlay/usr/local/bin/* 2>/dev/null || true
           find ish-arm64 -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: root-tar-gz
+          path: build
+
       - name: Select newest Xcode
         run: |
           set -euo pipefail
+          uname -m
           XCODE=$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -n 1)
           [ -n "$XCODE" ] || XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
           sudo xcode-select -s "$XCODE/Contents/Developer"
@@ -70,41 +103,28 @@ jobs:
           set -euo pipefail
           brew install meson ninja lld
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix llvm 2>/dev/null)/bin" >> "$GITHUB_PATH" || true
 
       - uses: actions/setup-node@v4
         with:
           node-version: 24
 
-      - name: Cache Alpine minirootfs
-        uses: actions/cache@v4
-        with:
-          path: build/rootfs-work/alpine-minirootfs-*.tar.gz
-          key: alpine-3.23-aarch64
-
-      - name: Build iSH-ARM64 CLI (emulator + fakefsify)
-        run: |
-          set -euo pipefail
-          command -v ld.lld
-          make emulator
-
-      - name: Build guest image (Alpine + Node 24 + dsh + pnpm)
-        run: |
-          set -euo pipefail
-          scripts/build-rootfs.sh
-          ls -lh build/root.tar.gz
-
       - name: Build app (unsigned)
         run: |
           set -euo pipefail
+          ls -lh build/root.tar.gz
+          command -v ld.lld meson ninja
+          set +e
           xcodebuild \
             -project DSH.xcodeproj -scheme DSH -configuration Release \
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$DERIVED_DATA" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             DSH_DEVELOPMENT_TEAM="" \
-            build | tee build/xcodebuild.log | grep -E '^(\*\*|error:|.*: error:|warning: .*entitlement)' || true
-          test "${PIPESTATUS[0]}" -eq 0 || { tail -n 200 build/xcodebuild.log; exit 1; }
+            build > build/xcodebuild.log 2>&1
+          rc=$?
+          set -e
+          grep -E '(error:|\*\* BUILD)' build/xcodebuild.log | head -n 80 || true
+          if [ $rc -ne 0 ]; then tail -n 150 build/xcodebuild.log; exit $rc; fi
 
       - name: Package IPA
         run: |
