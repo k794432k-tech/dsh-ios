@@ -17,6 +17,11 @@ on:
         description: "@deepseek-ai/dsh version for the guest image"
         type: string
         default: 0.3.0-rc.4
+      runner:
+        description: "macOS runner image (try another one if the job sits in the queue)"
+        type: choice
+        options: [macos-15, macos-26, macos-14]
+        default: macos-15
       release_tag:
         description: "Publish a GitHub Release with this tag (e.g. v1.1.0). Leave empty to only build."
         type: string
@@ -33,7 +38,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 180
     env:
       DSH_VERSION: ${{ inputs.dsh_version || '0.3.0-rc.4' }}
