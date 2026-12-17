@@ -47,4 +47,4 @@ cd "$DSH_WORKSPACE"
 exec node --expose-internals \
     /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js \
     --profile web --patch /usr/local/share/dsh/ios.patch.yml \
-    --host 127.0.0.1 --port "$PORT" "$@"
+    --host 127.0.0.1 --port "$PORT" --no-open "$@"

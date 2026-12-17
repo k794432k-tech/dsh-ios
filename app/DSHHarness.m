@@ -335,7 +335,7 @@ NSString *DSHHarnessStateName(DSHHarnessState state) {
     NSUInteger generation = self.launchGeneration;
     NSURL *url = self.baseURL;
     __weak typeof(self) weakSelf = self;
-    [DSHReadinessProbe checkURL:url timeout:5 completion:^(BOOL alive) {
+    [DSHReadinessProbe checkURL:url timeout:20 completion:^(BOOL alive) {
         typeof(self) self = weakSelf;
         if (self == nil)
             return;
