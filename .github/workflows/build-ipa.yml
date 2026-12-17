@@ -135,6 +135,25 @@ jobs:
           grep -E '(error:|\*\* BUILD)' build/xcodebuild.log | head -n 80 || true
           if [ $rc -ne 0 ]; then tail -n 150 build/xcodebuild.log; exit $rc; fi
 
+      - name: Verify build (guest VDSO, slices, rootfs)
+        run: |
+          set -euo pipefail
+          APP=$(find "$DERIVED_DATA/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -n 1)
+          if grep -q "building a stub" build/xcodebuild.log; then
+            echo "::error::iSH was built with a stub VDSO; guest processes would not run"; exit 1
+          fi
+          VDSO=$(find "$DERIVED_DATA" -name 'libvdso.so.elf' | head -n 1)
+          [ -n "$VDSO" ] && [ -s "$VDSO" ] || { echo "::error::libvdso.so.elf missing or empty"; exit 1; }
+          file "$VDSO"
+          file "$VDSO" | grep -q "ELF 64-bit LSB shared object, ARM aarch64" || { echo "::error::VDSO is not an aarch64 ELF"; exit 1; }
+          EXE="$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          lipo -info "$EXE"
+          lipo -info "$EXE" | grep -q arm64
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist"
+          tar tzf "$APP/root.tar.gz" | grep -E '^\./usr/local/bin/(dsh-serve|pnpm|dsh)$' 
+          tar tzf "$APP/root.tar.gz" | grep -c . | xargs echo "rootfs entries:"
+
       - name: Package IPA
         run: |
           set -euo pipefail
