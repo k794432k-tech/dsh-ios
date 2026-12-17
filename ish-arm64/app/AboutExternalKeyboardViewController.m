@@ -75,8 +75,8 @@ const int kCapsLockMappingSection = 0;
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0 && ![self.class capsLockMappingSupported])
-        return @"Caps Lock mapping is broken in iOS 13.\n\n"
-        @"Since iOS 13.4, Caps Lock can be remapped system-wide in Settings → General → Keyboard → Hardware Keyboard → Modifier Keys.";
+        return @"iOS 13 中 Caps Lock 映射不可用。\n\n"
+        @"从 iOS 13.4 起，可以在 设置 → 通用 → 键盘 → 实体键盘 → 修饰键 中全局重新映射 Caps Lock。";
     return [super tableView:tableView titleForFooterInSection:section];
 }
 

@@ -292,15 +292,15 @@ void SyncHostname(void) {
     if ([NSUserDefaults.standardUserDefaults integerForKey:kSkipStartupMessage] >= 1)
         return;
     if (!FsIsManaged()) {
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Install iSH’s built-in APK?"
-                                                                       message:@"iSH now includes the APK package manager, but it must be manually activated."
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"启用内置的 APK 包管理器？"
+                                                                       message:@"现在内置了 APK 包管理器，但需要手动启用。"
                                                                 preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"Show me how"
+        [alert addAction:[UIAlertAction actionWithTitle:@"告诉我怎么做"
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction * _Nonnull action) {
             [UIApplication openURL:@"https://go.ish.app/get-apk"];
         }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"Don't show again"
+        [alert addAction:[UIAlertAction actionWithTitle:@"不再显示"
                                                   style:UIAlertActionStyleDefault
                                                 handler:nil]];
         [vc presentViewController:alert animated:YES completion:nil];

@@ -96,7 +96,7 @@ char *previewString = "# cat /proc/ish/colors\r\n"
         self.fontPicker.preferredContentSize = CGSizeZero;
         self.fontPicker.navigationItem.title = @"Font";
         self.fontPicker.delegate = self;
-        self.fontPicker.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Reset" style:UIBarButtonItemStylePlain target:self action:@selector(resetFont:)];
+        self.fontPicker.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"重置" style:UIBarButtonItemStylePlain target:self action:@selector(resetFont:)];
     }
 }
 
@@ -128,17 +128,17 @@ enum {
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
-        case PreviewSection: return @"Preview";
-        case ColorSchemeSection: return @"Color Scheme";
-        case CursorSection: return @"Cursor";
-        case StatusBarSection: return @"Status Bar";
+        case PreviewSection: return @"预览";
+        case ColorSchemeSection: return @"配色方案";
+        case CursorSection: return @"光标";
+        case StatusBarSection: return @"状态栏";
         default: return nil;
     }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     switch (section) {
-        case PreviewSection: return @"Change the color scheme used for the preview.";
+        case PreviewSection: return @"切换预览所用的配色方案。";
         default: return nil;
     }
 }
@@ -209,13 +209,13 @@ enum {
         case ColorSchemeSection:
             switch (indexPath.row) {
                 case 0:
-                    cell.textLabel.text = @"Match System";
+                    cell.textLabel.text = @"跟随系统";
                     break;
                 case 1:
-                    cell.textLabel.text = @"Light";
+                    cell.textLabel.text = @"浅色";
                     break;
                 case 2:
-                    cell.textLabel.text = @"Dark";
+                    cell.textLabel.text = @"深色";
                     break;
             }
             cell.accessoryType = indexPath.row == UserPreferences.shared.colorScheme ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;

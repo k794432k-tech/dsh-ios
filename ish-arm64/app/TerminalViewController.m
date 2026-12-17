@@ -487,7 +487,7 @@
          [UIKeyCommand keyCommandWithInput:@"+"
                              modifierFlags:UIKeyModifierCommand
                                     action:@selector(increaseFontSize:)
-                      discoverabilityTitle:@"Increase Font Size"]];
+                      discoverabilityTitle:@"增大字号"]];
         [commands addObject:
          [UIKeyCommand keyCommandWithInput:@"="
                              modifierFlags:UIKeyModifierCommand
@@ -496,17 +496,17 @@
          [UIKeyCommand keyCommandWithInput:@"-"
                              modifierFlags:UIKeyModifierCommand
                                     action:@selector(decreaseFontSize:)
-                      discoverabilityTitle:@"Decrease Font Size"]];
+                      discoverabilityTitle:@"减小字号"]];
         [commands addObject:
          [UIKeyCommand keyCommandWithInput:@"0"
                              modifierFlags:UIKeyModifierCommand
                                     action:@selector(resetFontSize:)
-                      discoverabilityTitle:@"Reset Font Size"]];
+                      discoverabilityTitle:@"恢复默认字号"]];
         [commands addObject:
          [UIKeyCommand keyCommandWithInput:@","
                              modifierFlags:UIKeyModifierCommand
                                     action:@selector(showAbout:)
-                      discoverabilityTitle:@"Settings"]];
+                      discoverabilityTitle:@"设置"]];
     }
     return commands;
 }

@@ -531,7 +531,7 @@ static const char *metaKeys = "abcdefghijklmnopqrstuvwxyz0123456789-=[]\\;',./";
     [_keyCommands addObject:[UIKeyCommand keyCommandWithInput:@"k"
                                                 modifierFlags:UIKeyModifierCommand|UIKeyModifierShift
                                                        action:@selector(clearScrollback:)
-                                         discoverabilityTitle:@"Clear Scrollback"]];
+                                         discoverabilityTitle:@"清除滚动记录"]];
     return _keyCommands;
 }
 

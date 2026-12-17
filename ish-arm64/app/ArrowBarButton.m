@@ -68,7 +68,7 @@ static CGPoint anchors[] = {
     return self.accessibilityUpDown ? @"Arrow Keys Up or Down" : @"Arrow Keys Left or Right";
 }
 - (NSString *)accessibilityHint {
-    return @"Double tap to toggle direction";
+    return @"双击切换方向";
 }
 
 - (BOOL)accessibilityActivate {

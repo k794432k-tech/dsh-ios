@@ -118,9 +118,9 @@ enum {
     }
     switch (section) {
         case DefaultSection:
-            return @"Default Themes";
+            return @"默认主题";
         case UserSection:
-            return @"User Themes";
+            return @"用户主题";
         case ImportSection:
             return nil;
         default:
@@ -134,9 +134,9 @@ enum {
     }
     switch (section) {
         case DefaultSection:
-            return self->_preferUserTheme ? [NSString stringWithFormat:@"The default theme \"%@\" is currently being overridden by a user theme.", self->_theme.name] : nil;
+            return self->_preferUserTheme ? [NSString stringWithFormat:@"默认主题“%@”当前被用户主题覆盖。", self->_theme.name] : nil;
         case ImportSection:
-            return @"User themes are stored in the iSH documents directory, under the \"themes\" folder. You can access them within iSH by running\n\n# mount -t real \"$(cat /proc/ish/documents)/themes\" [folder]\n\nand manipulating them from there.";
+            return @"用户主题保存在 App 文稿目录的 \"themes\" 文件夹中。在终端里运行\n\n# mount -t real \"$(cat /proc/ish/documents)/themes\" [folder]\n\n即可访问和修改。";
         default:
             return nil;
     }
@@ -166,7 +166,7 @@ enum {
             theme = self->_userThemes[indexPath.row];
             break;
         case ImportSection:
-            cell.textLabel.text = @"Import Theme";
+            cell.textLabel.text = @"导入主题";
             cell.editingAccessoryType = UITableViewCellAccessoryNone;
             return cell;
     }
@@ -249,7 +249,7 @@ enum {
     if (self.isEditing) {
         return nil;
     } else {
-        NSMutableArray<UIContextualAction *> *actions = [NSMutableArray arrayWithObject:[UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal title:@"Duplicate" handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
+        NSMutableArray<UIContextualAction *> *actions = [NSMutableArray arrayWithObject:[UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal title:@"复制" handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
             [(indexPath.section == DefaultSection ? self->_defaultThemes : self->_userThemes)[indexPath.row] duplicateAsUserTheme];
             [tableView performBatchUpdates:^{
                 [tableView reloadSections:[NSIndexSet indexSetWithIndex:UserSection] withRowAnimation:UITableViewRowAnimationAutomatic];
@@ -257,7 +257,7 @@ enum {
             completionHandler(YES);
         }]];
         if (indexPath.section == UserSection) {
-            [actions addObject:[UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"Delete" handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
+            [actions addObject:[UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"删除" handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
                 [self deleteUserThemeAtIndexPath:indexPath];
                 completionHandler(YES);
             }]];

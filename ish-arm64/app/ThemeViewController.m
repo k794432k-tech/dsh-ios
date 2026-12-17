@@ -98,7 +98,7 @@ struct PaletteTextFields {
     _darkOverrideSwitch.on = self.theme.appearance.darkOverride;
     [_darkOverrideSwitch addTarget:self action:@selector(touchedOverrideSwitch:) forControlEvents:UIControlEventValueChanged];
     
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Duplicate" style:UIBarButtonItemStylePlain target:self action:@selector(duplicate:)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"复制" style:UIBarButtonItemStylePlain target:self action:@selector(duplicate:)];
 }
 
 - (void)duplicate:(UIBarButtonItem *)sender {
@@ -187,9 +187,9 @@ enum {
         case PaletteSection:
             return _singlePaletteSwitch.on ? @"Palette" : @"Light Palette";
         case PaletteSection2:
-            return @"Dark Palette";
+            return @"深色调色板";
         case UIOverrideSection:
-            return @"UI Overrides";
+            return @"界面覆盖";
         default:
             return nil;
     }
@@ -203,9 +203,9 @@ enum {
         case NameSection:
             return ![_nameTextField.text isEqualToString:self.theme.name] && [Theme themeForName:_nameTextField.text includingDefaultThemes:NO] ? @"A user theme with this name already exists." : nil;
         case SinglePaletteSection:
-            return @"When this is enabled, light and dark color schemes will share a single palette.";
+            return @"开启后，浅色和深色配色方案共用一套调色板。";
         case UIOverrideSection:
-            return @"Use a customized color scheme for user interface elements (keyboard, status bar) rather than one that matches the current palette.";
+            return @"界面元素（键盘、状态栏）使用自定义配色，而不是跟随当前调色板。";
         default:
             return nil;
     }
@@ -231,7 +231,7 @@ enum {
     cell.accessoryView = nil;
     switch (indexPath.section) {
         case NameSection:
-            cell.textLabel.text = @"Name";
+            cell.textLabel.text = @"名称";
             if (self.isEditable) {
                 [cell.contentView addSubview:_nameTextField];
                 [NSLayoutConstraint activateConstraints:@[
@@ -247,7 +247,7 @@ enum {
             }
             break;
         case SinglePaletteSection:
-            cell.textLabel.text = @"Single Palette";
+            cell.textLabel.text = @"单一调色板";
             cell.detailTextLabel.hidden = YES;
             cell.accessoryView = _singlePaletteSwitch;
             break;
@@ -256,15 +256,15 @@ enum {
             UITextField *detailTextField;
             switch (indexPath.row) {
                 case ForegroundRow:
-                    cell.textLabel.text = @"Foreground Color";
+                    cell.textLabel.text = @"前景色";
                     detailTextField = _paletteTextFields[indexPath.section - PaletteSection].foregroundTextField;
                     break;
                 case BackgroundRow:
-                    cell.textLabel.text = @"Background Color";
+                    cell.textLabel.text = @"背景色";
                     detailTextField = _paletteTextFields[indexPath.section - PaletteSection].backgroundTextField;
                     break;
                 case CursorRow:
-                    cell.textLabel.text = @"Cursor Color";
+                    cell.textLabel.text = @"光标颜色";
                     detailTextField = _paletteTextFields[indexPath.section - PaletteSection].cursorTextField;
                     break;
                 default:
@@ -291,11 +291,11 @@ enum {
             cell.detailTextLabel.hidden = YES;
             switch (indexPath.row) {
                 case 0:
-                    cell.textLabel.text = @"Use Dark UI for Light Color Scheme";
+                    cell.textLabel.text = @"浅色配色方案使用深色界面";
                     cell.accessoryView = self->_lightOverrideSwitch;
                     break;
                 case 1:
-                    cell.textLabel.text = @"Use Light UI for Dark Color Scheme";
+                    cell.textLabel.text = @"深色配色方案使用浅色界面";
                     cell.accessoryView = self->_darkOverrideSwitch;
                     break;
                 default:

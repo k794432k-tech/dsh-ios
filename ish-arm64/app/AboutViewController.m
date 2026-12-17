@@ -48,13 +48,13 @@
     if (self.recoveryMode) {
         self.includeDebugPanel = YES;
         self.navigationItem.title = @"Recovery Mode";
-        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Exit"
+        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"退出"
                                                                                   style:UIBarButtonItemStyleDone
                                                                                  target:self
                                                                                  action:@selector(exitRecovery:)];
         self.navigationItem.leftBarButtonItem = nil;
     }
-    _versionLabel.text = [NSString stringWithFormat:@"iSH %@ (Build %@)",
+    _versionLabel.text = [NSString stringWithFormat:@"DSH %@（构建 %@）",
                           [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
                           [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"]];
 
@@ -133,11 +133,11 @@
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 1) { // filesystems / upgrade
         if (!FsIsManaged()) {
-            return @"The current filesystem is not managed by iSH.";
+            return @"当前文件系统不由 iSH 管理。";
         } else if (!FsNeedsRepositoryUpdate()) {
-            return [NSString stringWithFormat:@"The current filesystem is using %s, which is the latest version.", CURRENT_APK_VERSION_STRING];
+            return [NSString stringWithFormat:@"当前文件系统使用 %s，已是最新版本。", CURRENT_APK_VERSION_STRING];
         } else {
-            return [NSString stringWithFormat:@"An upgrade to %s is available.", CURRENT_APK_VERSION_STRING];
+            return [NSString stringWithFormat:@"可以升级到 %s。", CURRENT_APK_VERSION_STRING];
         }
     }
     return [super tableView:tableView titleForFooterInSection:section];
@@ -167,13 +167,13 @@
 }
 
 - (void)confirmResetRootfs {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Reset Rootfs"
-                                                                   message:@"This will delete the current filesystem and re-import from the built-in rootfs. All data in the current filesystem will be lost."
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"重置根文件系统"
+                                                                   message:@"这会删除当前文件系统，并从 App 内置的系统镜像重新导入。当前文件系统中的所有数据都会丢失。"
                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
                                               style:UIAlertActionStyleCancel
                                             handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Reset"
+    [alert addAction:[UIAlertAction actionWithTitle:@"重置"
                                               style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *action) {
         [self performResetRootfs];
@@ -202,10 +202,10 @@
         NSError *importError = nil;
         if (![roots importRootFromArchive:archive name:defaultRoot error:&importError progressReporter:nil]) {
             NSLog(@"Failed to import root: %@", importError);
-            UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:@"Reset Failed"
+            UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:@"重置失败"
                                                                               message:importError.localizedDescription
                                                                        preferredStyle:UIAlertControllerStyleAlert];
-            [errAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+            [errAlert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
             [self presentViewController:errAlert animated:YES completion:nil];
             return;
         }

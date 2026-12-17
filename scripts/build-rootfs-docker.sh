@@ -106,6 +106,17 @@ apk del --no-progress nodejs-dev python3 make g++ >/dev/null 2>&1 || true
 apk add --no-progress libstdc++ libgcc >/dev/null
 rm -rf /root/.npm /root/.cache /root/.local/share/pnpm/store /var/cache/apk/* /usr/local/lib/node_modules/node-pty/build/Release/obj.target
 printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf.dsh-ios
+cat > /etc/motd <<'MOTD'
+欢迎使用 DSH 内置的 Alpine Linux！
+
+常用命令：
+  apk add <软件包>     安装软件（apk search 可搜索）
+  dsh --version        查看 DeepSeek Harness 版本
+  cd ~/workspace       DSH 的工作目录
+
+这个终端和 DSH 共用同一个 Linux 环境。
+
+MOTD
 echo "guest node: $(node -v), dsh: $($DSH --version), pnpm: $(pnpm --version)"
 du -sh /usr/local/lib/node_modules
 rm -rf /tmp/* 2>/dev/null || true
