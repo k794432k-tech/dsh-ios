@@ -40,9 +40,11 @@ fi
 
 cd "$DSH_WORKSPACE"
 
+# Launcher flags (--profile, --patch) must come before the first argument the
+# launcher does not know; --host/--port and everything after go to the web app.
 # --expose-internals: cordis-plugin-hmr needs Node internals; the prebuilt
 # node-addon-require-builtin shim has no musl build, so use the flag instead.
 exec node --expose-internals \
     /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js \
-    web --host 127.0.0.1 --port "$PORT" \
-    --patch /usr/local/share/dsh/ios.patch.yml "$@"
+    --profile web --patch /usr/local/share/dsh/ios.patch.yml \
+    --host 127.0.0.1 --port "$PORT" "$@"
