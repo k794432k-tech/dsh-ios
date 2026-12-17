@@ -335,7 +335,16 @@ NSString *DSHHarnessStateName(DSHHarnessState state) {
     NSUInteger generation = self.launchGeneration;
     NSURL *url = self.baseURL;
     __weak typeof(self) weakSelf = self;
-    [DSHReadinessProbe checkURL:url timeout:20 completion:^(BOOL alive) {
+    // 从挂起中恢复时，模拟器里的服务要先"醒过来"，第一次探测常常超时。
+    // 先连探两次（每次 20 秒），都失败才重启，避免白白多等 45 秒。
+    void (^check)(void (^)(BOOL)) = ^(void (^done)(BOOL)) {
+        [DSHReadinessProbe checkURL:url timeout:20 completion:^(BOOL first) {
+            if (first) { done(YES); return; }
+            [weakSelf.log append:@"[dsh-ios] health check slow; probing again"];
+            [DSHReadinessProbe checkURL:url timeout:20 completion:done];
+        }];
+    };
+    check(^(BOOL alive) {
         typeof(self) self = weakSelf;
         if (self == nil)
             return;
@@ -349,7 +358,7 @@ NSString *DSHHarnessStateName(DSHHarnessState state) {
         }
         for (void (^callback)(BOOL) in completions)
             callback(alive && stillCurrent);
-    }];
+    });
 }
 
 @end
