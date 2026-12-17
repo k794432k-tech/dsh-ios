@@ -98,11 +98,20 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Install build tools
+      # Homebrew no longer ships Intel bottles for llvm/lld (it compiles them for
+      # hours), so take meson/ninja from pip and ld.lld from the zig wheel.
+      # lld only links the aarch64 guest VDSO; Apple clang does the compiling.
+      - name: Install build tools (meson, ninja, ld.lld)
         run: |
           set -euo pipefail
-          brew install meson ninja lld
-          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install -q meson ninja ziglang
+          BIN="$RUNNER_TEMP/tools/bin"
+          printf '#!/bin/sh\nexec "%s/python3" -m ziglang ld.lld "$@"\n' "$BIN" > "$BIN/ld.lld"
+          chmod +x "$BIN/ld.lld"
+          echo "$BIN" >> "$GITHUB_PATH"
+          "$BIN/ld.lld" --version
+          "$BIN/meson" --version; "$BIN/ninja" --version
 
       - uses: actions/setup-node@v4
         with:
