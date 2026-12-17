@@ -102,8 +102,8 @@ static const NSTimeInterval kPickerTimeout = 180;
 + (void)installOn:(DSHHostBridge *)bridge {
     [DSHCapabilityRegistry.shared registerCapability:
         [[DSHCapability alloc] initWithIdentifier:DSHCapabilityPhotosImport
-                                            title:@"Photos (import)"
-                                          details:@"Lets the agent ask for a photo. You pick it; DSH never sees the library."
+                                            title:@"照片（导入）"
+                                          details:@"允许 Agent 请求一张照片。照片由你挑选，DSH 看不到整个相册。"
                                              gate:DSHCapabilityGateEnabledOnly
                                  enabledByDefault:YES
                                         available:YES]];

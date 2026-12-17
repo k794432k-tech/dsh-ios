@@ -475,8 +475,8 @@ static const int64_t kQueryTimeoutSeconds = 5;
 
 + (void)installOn:(DSHHostBridge *)bridge {
     DSHCapability *health = [[DSHCapability alloc] initWithIdentifier:DSHCapabilityHealthRead
-                                                                title:@"Apple Health (read)"
-                                                              details:@"Steps, distance, energy, heart rate, sleep and workouts from Health."
+                                                                title:@"Apple 健康（读取）"
+                                                              details:@"健康 App 中的步数、距离、能量、心率、睡眠和体能训练。"
                                                                  gate:DSHCapabilityGateSystemPermission
                                                      enabledByDefault:YES
                                                             available:HKHealthStore.isHealthDataAvailable];

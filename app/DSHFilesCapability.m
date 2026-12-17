@@ -80,14 +80,14 @@ static const NSTimeInterval kPickerTimeout = 120;
 + (void)installOn:(DSHHostBridge *)bridge {
     DSHCapabilityRegistry *registry = DSHCapabilityRegistry.shared;
     [registry registerCapability:[[DSHCapability alloc] initWithIdentifier:DSHCapabilityFilesImport
-                                                                    title:@"Files (import)"
-                                                                  details:@"Opens the file picker so you can hand a file to the agent. You choose the file."
+                                                                    title:@"文件（导入）"
+                                                                  details:@"打开文件选择器，把文件交给 Agent。文件由你来选。"
                                                                      gate:DSHCapabilityGateEnabledOnly
                                                          enabledByDefault:YES
                                                                 available:YES]];
     [registry registerCapability:[[DSHCapability alloc] initWithIdentifier:DSHCapabilityFilesExport
-                                                                    title:@"Files (export)"
-                                                                  details:@"Lets the agent save a file out of DSH; you choose where it goes."
+                                                                    title:@"文件（导出）"
+                                                                  details:@"允许 Agent 把文件存到 DSH 之外，保存位置由你来选。"
                                                                      gate:DSHCapabilityGatePerCall
                                                          enabledByDefault:YES
                                                                 available:YES]];
@@ -165,8 +165,8 @@ static const NSTimeInterval kPickerTimeout = 120;
             safeName = [@"export-" stringByAppendingString:safeName];
 
         DSHConfirmationOutcome outcome =
-            [DSHCallConfirmation confirmTitle:@"Save a file out of DSH?"
-                                       detail:[NSString stringWithFormat:@"DSH wants to save “%@” (%.1f KB). You will choose where it goes.",
+            [DSHCallConfirmation confirmTitle:@"把文件存到 DSH 之外？"
+                                       detail:[NSString stringWithFormat:@"DSH 想保存“%@”（%.1f KB），保存位置由你来选。",
                                                DSHDisplayValue(safeName, 80), data.length / 1024.0]
                                    capability:DSHCapabilityFilesExport];
         DSHHostBridgeResponse *refusal = [DSHCallConfirmation refusalFor:outcome action:[NSString stringWithFormat:@"saving “%@”", DSHDisplayValue(safeName, 80)]];

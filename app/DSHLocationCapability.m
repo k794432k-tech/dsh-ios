@@ -101,8 +101,8 @@ static DSHLocationFix *sPrompt;
 + (void)installOn:(DSHHostBridge *)bridge {
     DSHCapability *capability =
         [[DSHCapability alloc] initWithIdentifier:DSHCapabilityLocationRead
-                                            title:@"Location"
-                                          details:@"One fix at a time, when the agent asks. DSH never tracks you in the background."
+                                            title:@"定位"
+                                          details:@"只在 Agent 请求时定位一次。DSH 不会在后台追踪你。"
                                              gate:DSHCapabilityGateSystemPermission
                                  enabledByDefault:YES
                                         // Core Location is present on every supported iOS

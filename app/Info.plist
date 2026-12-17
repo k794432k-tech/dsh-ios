@@ -2,8 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleAllowMixedLocalizations</key>
+	<true/>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<string>zh-Hans</string>
 	<key>CFBundleDisplayName</key>
 	<string>DSHIOS</string>
 	<key>CFBundleExecutable</key>
@@ -12,6 +14,10 @@
 	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>zh-Hans</string>
+	</array>
 	<key>CFBundleName</key>
 	<string>$(PRODUCT_NAME)</string>
 	<key>CFBundlePackageType</key>
@@ -32,25 +38,25 @@
 		<true/>
 	</dict>
 	<key>NSCalendarsFullAccessUsageDescription</key>
-	<string>DSH lets the agent read your calendar when you turn the Calendar capability on.</string>
+	<string>在 DSH ▸ 设备能力 中打开「日历」后，DSH 会让 Agent 读取你的日历，并在你确认后添加日程。</string>
 	<key>NSCalendarsUsageDescription</key>
-	<string>DSH lets the agent read your calendar when you turn the Calendar capability on.</string>
+	<string>在 DSH ▸ 设备能力 中打开「日历」后，DSH 会让 Agent 读取你的日历，并在你确认后添加日程。</string>
 	<key>NSContactsUsageDescription</key>
-	<string>DSH looks up contacts by name when you ask the agent about someone, and only after you switch Contacts on in DSH ▸ Capabilities.</string>
+	<string>只有在 DSH ▸ 设备能力 中打开「通讯录」后，DSH 才会在你向 Agent 问起某人时按姓名查找联系人。</string>
 	<key>NSHealthShareUsageDescription</key>
-	<string>DSH can read your Health data — steps, heart rate, sleep and workouts — only after you switch Apple Health on in DSH ▸ Capabilities, and only to answer what you ask the agent.</string>
+	<string>只有在 DSH ▸ 设备能力 中打开「Apple 健康」后，DSH 才会读取步数、心率、睡眠和体能训练等健康数据，且只用于回答你的问题。</string>
 	<key>NSHealthUpdateUsageDescription</key>
-	<string>DSH never writes to Apple Health. It only reads, and only after you switch Apple Health on in DSH ▸ Capabilities. This description is required because the app links HealthKit.</string>
+	<string>DSH 不会写入 Apple 健康数据，只在你于 DSH ▸ 设备能力 中打开后读取。因为 App 链接了 HealthKit，系统要求提供这段说明。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>DSH runs a local web server inside the app and connects to it over loopback.</string>
+	<string>DSH 在 App 内运行一个本地网页服务，并通过本机回环地址连接它。</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>DSH uses your location only while you are using the app, when the agent needs it for something you asked and after you switch Location on in DSH ▸ Capabilities. DSH does not track your location in the background.</string>
+	<string>只有在你使用 App、Agent 为完成你的请求需要定位，并且你已在 DSH ▸ 设备能力 中打开「定位」时，DSH 才会获取位置。DSH 不会在后台追踪你的位置。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>DSH asks for your location only when the agent needs it for something you asked, and only after you switch Location on in DSH ▸ Capabilities. It never tracks you in the background.</string>
+	<string>只有当 Agent 为完成你的请求需要定位，并且你已在 DSH ▸ 设备能力 中打开「定位」时，DSH 才会获取位置。DSH 不会在后台追踪你。</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
-	<string>DSH lets the agent read your reminders when you turn the Reminders capability on.</string>
+	<string>在 DSH ▸ 设备能力 中打开「提醒事项」后，DSH 会让 Agent 读取你的提醒事项，并在你确认后添加提醒。</string>
 	<key>NSRemindersUsageDescription</key>
-	<string>DSH lets the agent read your reminders when you turn the Reminders capability on.</string>
+	<string>在 DSH ▸ 设备能力 中打开「提醒事项」后，DSH 会让 Agent 读取你的提醒事项，并在你确认后添加提醒。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

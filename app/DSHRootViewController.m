@@ -71,7 +71,17 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
     config.websiteDataStore = WKWebsiteDataStore.defaultDataStore;
     config.applicationNameForUserAgent = kDSHUserAgentSuffix;
     config.defaultWebpagePreferences.allowsContentJavaScript = YES;
-    self.webView = [[WKWebView alloc] initWithFrame:CGRectZero configuration:config];
+    // 中文版：DSH 网页界面在没有显式语言设置时跟随浏览器语言。WKWebView 报告的是
+    // App 自身的本地化语言，这里固定为简体中文；用户在 DSH 设置里手动选的语言仍然优先。
+    NSString *zhLocale =
+        @"(function(){try{var l=['zh-CN','zh','en'];"
+        @"Object.defineProperty(navigator,'languages',{get:function(){return l.slice();},configurable:true});"
+        @"Object.defineProperty(navigator,'language',{get:function(){return 'zh-CN';},configurable:true});"
+        @"}catch(e){}})();";
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:zhLocale
+                                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                                    forMainFrameOnly:NO]];
+    self.webView =[[WKWebView alloc] initWithFrame:CGRectZero configuration:config];
     self.webView.navigationDelegate = self;
     self.webView.UIDelegate = self;
     self.webView.allowsBackForwardNavigationGestures = NO;
@@ -103,7 +113,7 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
     dot.backgroundColor = UIColor.systemOrangeColor;
     dot.accessibilityIdentifier = @"dsh.statusdot";
     dot.isAccessibilityElement = YES;
-    dot.accessibilityLabel = @"Harness status";
+    dot.accessibilityLabel = @"DSH 状态";
     self.statusDot = dot;
 
     UILabel *title = [UILabel new];
@@ -119,17 +129,17 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
     UIButton *activity = [self barButtonWithSymbol:@"antenna.radiowaves.left.and.right"
                                             action:@selector(presentActivity)
                                         identifier:@"dsh.activityindicator"];
-    activity.accessibilityLabel = @"Recent capability use";
+    activity.accessibilityLabel = @"最近使用的设备能力";
     activity.tintColor = UIColor.systemOrangeColor;
     activity.hidden = YES;
     self.activityIndicatorButton = activity;
 
     UIButton *terminal = [self barButtonWithSymbol:@"terminal" action:@selector(presentTerminal) identifier:@"dsh.terminal"];
-    terminal.accessibilityLabel = @"Terminal";
+    terminal.accessibilityLabel = @"终端";
     self.terminalButton = terminal;
 
     UIButton *menu = [self barButtonWithSymbol:@"ellipsis.circle" action:nil identifier:@"dsh.menu"];
-    menu.accessibilityLabel = @"More";
+    menu.accessibilityLabel = @"更多";
     menu.showsMenuAsPrimaryAction = YES;
     menu.menu = [self buildMenu];
     self.menuButton = menu;
@@ -181,19 +191,19 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
 
 - (UIMenu *)buildMenu {
     __weak typeof(self) weakSelf = self;
-    UIAction *reload = [UIAction actionWithTitle:@"Reload" image:[UIImage systemImageNamed:@"arrow.clockwise"] identifier:@"dsh.reload" handler:^(UIAction *a) { [weakSelf reloadWebView]; }];
-    UIAction *terminal = [UIAction actionWithTitle:@"Terminal" image:[UIImage systemImageNamed:@"terminal"] identifier:@"dsh.terminal.menu" handler:^(UIAction *a) { [weakSelf presentTerminal]; }];
-    UIAction *capabilities = [UIAction actionWithTitle:@"Capabilities" image:[UIImage systemImageNamed:@"switch.2"] identifier:@"dsh.capabilities" handler:^(UIAction *a) { [weakSelf presentCapabilities]; }];
-    UIAction *activity = [UIAction actionWithTitle:@"Activity" image:[UIImage systemImageNamed:@"list.bullet.rectangle"] identifier:@"dsh.activity" handler:^(UIAction *a) { [weakSelf presentActivity]; }];
-    UIAction *log = [UIAction actionWithTitle:@"Server Log" image:[UIImage systemImageNamed:@"doc.text.magnifyingglass"] identifier:@"dsh.log" handler:^(UIAction *a) { [weakSelf presentLog]; }];
-    UIAction *restart = [UIAction actionWithTitle:@"Restart Harness" image:[UIImage systemImageNamed:@"arrow.triangle.2.circlepath"] identifier:@"dsh.restart" handler:^(UIAction *a) { [weakSelf confirmRestart]; }];
+    UIAction *reload = [UIAction actionWithTitle:@"重新加载" image:[UIImage systemImageNamed:@"arrow.clockwise"] identifier:@"dsh.reload" handler:^(UIAction *a) { [weakSelf reloadWebView]; }];
+    UIAction *terminal = [UIAction actionWithTitle:@"终端" image:[UIImage systemImageNamed:@"terminal"] identifier:@"dsh.terminal.menu" handler:^(UIAction *a) { [weakSelf presentTerminal]; }];
+    UIAction *capabilities = [UIAction actionWithTitle:@"设备能力" image:[UIImage systemImageNamed:@"switch.2"] identifier:@"dsh.capabilities" handler:^(UIAction *a) { [weakSelf presentCapabilities]; }];
+    UIAction *activity = [UIAction actionWithTitle:@"活动记录" image:[UIImage systemImageNamed:@"list.bullet.rectangle"] identifier:@"dsh.activity" handler:^(UIAction *a) { [weakSelf presentActivity]; }];
+    UIAction *log = [UIAction actionWithTitle:@"服务日志" image:[UIImage systemImageNamed:@"doc.text.magnifyingglass"] identifier:@"dsh.log" handler:^(UIAction *a) { [weakSelf presentLog]; }];
+    UIAction *restart = [UIAction actionWithTitle:@"重启 DSH" image:[UIImage systemImageNamed:@"arrow.triangle.2.circlepath"] identifier:@"dsh.restart" handler:^(UIAction *a) { [weakSelf confirmRestart]; }];
     restart.attributes = UIMenuElementAttributesDestructive;
-    UIAction *repair = [UIAction actionWithTitle:@"Repair Linux Environment" image:[UIImage systemImageNamed:@"wrench.and.screwdriver"] identifier:@"dsh.repair" handler:^(UIAction *a) { [weakSelf confirmRepair]; }];
-    UIAction *safari = [UIAction actionWithTitle:@"Open in Safari" image:[UIImage systemImageNamed:@"safari"] identifier:@"dsh.safari" handler:^(UIAction *a) {
+    UIAction *repair = [UIAction actionWithTitle:@"修复 Linux 环境" image:[UIImage systemImageNamed:@"wrench.and.screwdriver"] identifier:@"dsh.repair" handler:^(UIAction *a) { [weakSelf confirmRepair]; }];
+    UIAction *safari = [UIAction actionWithTitle:@"在 Safari 中打开" image:[UIImage systemImageNamed:@"safari"] identifier:@"dsh.safari" handler:^(UIAction *a) {
         NSURL *url = DSHHarness.shared.baseURL;
         if (url) [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
     }];
-    UIAction *about = [UIAction actionWithTitle:@"About DSH" image:[UIImage systemImageNamed:@"info.circle"] identifier:@"dsh.about" handler:^(UIAction *a) { [weakSelf presentAbout]; }];
+    UIAction *about = [UIAction actionWithTitle:@"关于 DSH" image:[UIImage systemImageNamed:@"info.circle"] identifier:@"dsh.about" handler:^(UIAction *a) { [weakSelf presentAbout]; }];
     NSMutableArray<UIMenuElement *> *children = [NSMutableArray arrayWithObjects:reload, terminal, nil];
     [children addObjectsFromArray:@[capabilities, activity, log, [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[safari, restart, repair]], about]];
     return [UIMenu menuWithChildren:children];
@@ -252,8 +262,8 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
             [self.overlay showStarting:boot.statusMessage];
             [self.overlay setDeterminateProgress:boot.progress
                                           detail:boot.progress >= 0
-                                                 ? [NSString stringWithFormat:@"%.0f%% · first launch only", boot.progress * 100]
-                                                 : @"this takes a moment on first launch"];
+                                                 ? [NSString stringWithFormat:@"%.0f%% · 仅首次启动需要", boot.progress * 100]
+                                                 : @"首次启动需要一点时间"];
         }
         return;
     }
@@ -261,11 +271,11 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
     switch (h.state) {
         case DSHHarnessStateIdle:
         case DSHHarnessStateStarting:
-            [self.overlay showStarting:@"Starting DeepSeek Harness…"];
+            [self.overlay showStarting:@"正在启动 DeepSeek Harness…"];
             [self.overlay setProgressStartedAt:h.launchStartedAt ?: NSDate.date expected:h.expectedStartupDuration];
             break;
         case DSHHarnessStateRestarting:
-            [self.overlay showStarting:@"Restarting the harness…"];
+            [self.overlay showStarting:@"正在重启 DSH…"];
             [self.overlay setProgressStartedAt:nil expected:0];
             self.pageLoaded = NO;
             break;
@@ -276,10 +286,10 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
                 [self.overlay hide];
             break;
         case DSHHarnessStateFailed:
-            [self.overlay showFailure:h.lastError ?: @"The harness could not be started."];
+            [self.overlay showFailure:h.lastError ?: @"DSH 无法启动。"];
             break;
         case DSHHarnessStateStopped:
-            [self.overlay showFailure:@"The harness is stopped."];
+            [self.overlay showFailure:@"DSH 已停止。"];
             break;
     }
 }
@@ -288,7 +298,7 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
     NSURL *url = DSHHarness.shared.baseURL;
     if (url == nil)
         return;
-    [self.overlay showStarting:@"Loading the interface…"];
+    [self.overlay showStarting:@"正在加载界面…"];
     [self.overlay setProgressStartedAt:nil expected:0];
     self.loadedPort = DSHHarness.shared.port;
     self.pageLoaded = NO;
@@ -319,28 +329,28 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
 }
 
 - (void)confirmRestart {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Restart the harness?"
-                                                                   message:@"Running agent turns are interrupted; sessions are kept on disk."
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"重启 DSH？"
+                                                                   message:@"正在进行的对话会被中断，会话记录会保留。"
                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Restart" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"重启" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         [DSHHarness.shared restart];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)confirmRepair {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Repair the Linux environment?"
-        message:@"On the next launch DSH will reinstall its bundled Linux system and migrate your sessions, credentials and workspace. The current system is kept until migration succeeds."
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"修复 Linux 环境？"
+        message:@"下次启动时，DSH 会重新安装内置的 Linux 系统，并迁移你的会话、凭据和工作区。迁移成功前会保留当前系统。"
         preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Repair on Next Launch" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"下次启动时修复" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         [DSHRootUpgrader.shared scheduleRepairOnNextLaunch];
         [DSHHarness.shared.log append:@"[dsh-ios] Linux environment repair scheduled for next launch"];
-        UIAlertController *done = [UIAlertController alertControllerWithTitle:@"Repair scheduled"
-            message:@"Close DSH and open it again. Your user data will be migrated after the fresh system boots."
+        UIAlertController *done = [UIAlertController alertControllerWithTitle:@"已安排修复"
+            message:@"请关闭 DSH 后重新打开。新系统启动后会迁移你的数据。"
             preferredStyle:UIAlertControllerStyleAlert];
-        [done addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [done addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:done animated:YES completion:nil];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
@@ -390,11 +400,11 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
                          [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
                          [NSBundle.mainBundle objectForInfoDictionaryKey:(NSString *) kCFBundleVersionKey]];
     NSString *message = [NSString stringWithFormat:
-                         @"DSH %@\n\nDeepSeek Harness running in an Alpine Linux guest (iSH ARM64 emulator) inside this app.\n\nServer: %@\nState: %@\nStartup: %.1fs · restarts: %lu\n\n%@",
+                         @"DSH %@\n\nDeepSeek Harness 运行在本 App 内置的 Alpine Linux 环境中（iSH ARM64 模拟器）。\n\n服务地址：%@\n状态：%@\n启动耗时：%.1f 秒 · 重启次数：%lu\n\n%@",
                          version, h.baseURL.absoluteString ?: @"–", DSHHarnessStateName(h.state), h.lastStartupDuration,
                          (unsigned long) h.restartCount, DSHStartupMetrics.shared.summary];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"About DSH" message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"关于 DSH" message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
@@ -407,10 +417,10 @@ static const NSTimeInterval kInterruptedNoticeVisible = 8;
     // The bar, not an alert: the user came back to carry on, and a dialog to
     // dismiss first would be in the way of the thing they returned for.
     BOOL ready = [note.userInfo[DSHTurnRecoveryStatusKey] isEqualToString:@"server-ready"];
-    self.titleLabel.text = ready ? @"DSH · checking interrupted turn" : @"DSH · turn interrupted";
+    self.titleLabel.text = ready ? @"DSH · 正在检查被中断的对话" : @"DSH · 对话被中断";
     self.titleLabel.accessibilityLabel =
-        ready ? @"A turn was interrupted while DSH was away. The server is available; check the conversation before retrying."
-              : @"A turn was interrupted while DSH was away and the server is unavailable. DSH is recovering it.";
+        ready ? @"DSH 在后台时有一轮对话被中断了。服务可用，请先查看对话再重试。"
+              : @"DSH 在后台时有一轮对话被中断，服务暂不可用，正在恢复。";
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(applyHarnessState) object:nil];
     [self performSelector:@selector(applyHarnessState) withObject:nil afterDelay:kInterruptedNoticeVisible];
 }
@@ -439,7 +449,7 @@ static const NSTimeInterval kActivityIndicatorVisible = 6;
     self.activityIndicatorButton.tintColor = entry.outcome == DSHActivityOutcomeOK
         ? UIColor.systemOrangeColor : UIColor.systemGrayColor;
     self.activityIndicatorButton.accessibilityLabel =
-        [NSString stringWithFormat:@"%@ used %@", entry.name, DSHActivityOutcomeName(entry.outcome)];
+        [NSString stringWithFormat:@"%@ 已使用（%@）", entry.name, DSHActivityOutcomeName(entry.outcome)];
     if (self.activityIndicatorButton.isHidden) {
         self.activityIndicatorButton.hidden = NO;
         self.activityIndicatorButton.alpha = 0;
@@ -463,9 +473,9 @@ static const NSTimeInterval kActivityIndicatorVisible = 6;
 
 - (NSArray<UIKeyCommand *> *)keyCommands {
     UIKeyCommand *reload = [UIKeyCommand keyCommandWithInput:@"r" modifierFlags:UIKeyModifierCommand action:@selector(reloadWebView)];
-    reload.discoverabilityTitle = @"Reload";
+    reload.discoverabilityTitle = @"重新加载";
     UIKeyCommand *terminal = [UIKeyCommand keyCommandWithInput:@"t" modifierFlags:UIKeyModifierCommand | UIKeyModifierShift action:@selector(presentTerminal)];
-    terminal.discoverabilityTitle = @"Terminal";
+    terminal.discoverabilityTitle = @"终端";
     return @[reload, terminal];
 }
 
@@ -531,7 +541,7 @@ static const NSTimeInterval kActivityIndicatorVisible = 6;
     self.pageLoaded = NO;
     NSUInteger generation = self.pageLoadGeneration;
     [DSHHarness.shared.log append:[NSString stringWithFormat:@"[dsh-ios] page load failed: %@", error.localizedDescription]];
-    [self.overlay showStarting:@"Waiting for the harness…"];
+    [self.overlay showStarting:@"正在等待 DSH…"];
     // The server was answering a moment ago; give it a beat and retry, and
     // let the harness restart it if it is really gone.
     __weak typeof(self) weakSelf = self;
@@ -610,22 +620,22 @@ static const NSTimeInterval kActivityIndicatorVisible = 6;
 
 - (void)webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { completionHandler(); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { completionHandler(); }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)webView:(WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))completionHandler {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) { completionHandler(NO); }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { completionHandler(YES); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) { completionHandler(NO); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { completionHandler(YES); }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)webView:(WKWebView *)webView runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt defaultText:(NSString *)defaultText initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSString * _Nullable))completionHandler {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil message:prompt preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.text = defaultText; }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) { completionHandler(nil); }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { completionHandler(alert.textFields.firstObject.text); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) { completionHandler(nil); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { completionHandler(alert.textFields.firstObject.text); }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
