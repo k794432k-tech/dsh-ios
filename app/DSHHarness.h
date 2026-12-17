@@ -50,6 +50,9 @@ extern NSNotificationName const DSHHarnessStateDidChangeNotification;
 @property (nonatomic, readonly) uint16_t port;
 /// http://127.0.0.1:<port>/ once a port is chosen (may be nil before start).
 @property (nonatomic, readonly, nullable) NSURL *baseURL;
+/// dsh 0.3 的登录入口：baseURL 加上本次进程打印的一次性 token（?token=…）。
+/// 首次打开它会换取一个长期有效的 Cookie；token 还没打印出来时为 nil。
+@property (nonatomic, readonly, nullable) NSURL *entryURL;
 @property (nonatomic, readonly) DSHLogBuffer *log;
 @property (nonatomic, readonly) NSUInteger restartCount;
 @property (nonatomic, readonly, nullable) NSString *lastError;

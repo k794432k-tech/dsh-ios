@@ -33,6 +33,8 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
 @property (nonatomic, nullable) TerminalViewController *terminalVC;
 @property (nonatomic) uint16_t loadedPort;
 @property (nonatomic) BOOL pageLoaded;
+@property (nonatomic, strong, nullable) NSDate *tokenWaitStartedAt;
+@property (nonatomic) uint16_t tokenWaitPort;
 @property (nonatomic) NSUInteger pageLoadGeneration;
 @property (nonatomic) NSMutableDictionary<NSValue *, NSURL *> *downloadDestinations;
 @end
@@ -200,7 +202,7 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
     restart.attributes = UIMenuElementAttributesDestructive;
     UIAction *repair = [UIAction actionWithTitle:@"修复 Linux 环境" image:[UIImage systemImageNamed:@"wrench.and.screwdriver"] identifier:@"dsh.repair" handler:^(UIAction *a) { [weakSelf confirmRepair]; }];
     UIAction *safari = [UIAction actionWithTitle:@"在 Safari 中打开" image:[UIImage systemImageNamed:@"safari"] identifier:@"dsh.safari" handler:^(UIAction *a) {
-        NSURL *url = DSHHarness.shared.baseURL;
+        NSURL *url = DSHHarness.shared.entryURL ?: DSHHarness.shared.baseURL;
         if (url) [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
     }];
     UIAction *about = [UIAction actionWithTitle:@"关于 DSH" image:[UIImage systemImageNamed:@"info.circle"] identifier:@"dsh.about" handler:^(UIAction *a) { [weakSelf presentAbout]; }];
@@ -295,9 +297,30 @@ static NSString *const kDSHUserAgentSuffix = @" DSH-iOS/1.0";
 }
 
 - (void)loadHarness {
-    NSURL *url = DSHHarness.shared.baseURL;
-    if (url == nil)
-        return;
+    NSURL *url = DSHHarness.shared.entryURL;
+    if (url == nil) {
+        // dsh 0.3 要先用启动时打印的 token 换取 Cookie，否则只会得到 unauthorized。
+        // token 在服务就绪后才打印，先等一会儿；等不到（比如旧 Cookie 仍有效）再直接打开。
+        if (DSHHarness.shared.baseURL == nil)
+            return;
+        if (self.tokenWaitStartedAt == nil || self.tokenWaitPort != DSHHarness.shared.port) {
+            self.tokenWaitStartedAt = NSDate.date;
+            self.tokenWaitPort = DSHHarness.shared.port;
+        }
+        if (-self.tokenWaitStartedAt.timeIntervalSinceNow < 15) {
+            [self.overlay showStarting:@"正在登录 DSH…"];
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) (0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                typeof(self) self = weakSelf;
+                if (self && !self.pageLoaded && DSHHarness.shared.state == DSHHarnessStateReady)
+                    [self loadHarness];
+            });
+            return;
+        }
+        [DSHHarness.shared.log append:@"[dsh-ios] no launch token printed; opening without it"];
+        url = DSHHarness.shared.baseURL;
+    }
+    self.tokenWaitStartedAt = nil;
     [self.overlay showStarting:@"正在加载界面…"];
     [self.overlay setProgressStartedAt:nil expected:0];
     self.loadedPort = DSHHarness.shared.port;

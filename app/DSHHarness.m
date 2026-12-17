@@ -28,6 +28,7 @@ NSString *DSHHarnessStateName(DSHHarnessState state) {
 }
 
 @interface DSHHarness ()
+@property (nonatomic, copy, nullable) NSString *launchToken;
 @property (nonatomic) id<DSHGuestProcessLauncher> launcher;
 @property (nonatomic, readwrite) DSHHarnessState state;
 @property (nonatomic, readwrite) uint16_t port;
@@ -86,6 +87,38 @@ NSString *DSHHarnessStateName(DSHHarnessState state) {
     if (self.port == 0)
         return nil;
     return [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/", self.port]];
+}
+
+- (NSURL *)entryURL {
+    NSURL *base = self.baseURL;
+    if (base == nil || self.launchToken.length == 0)
+        return nil;
+    NSURLComponents *c = [NSURLComponents componentsWithURL:base resolvingAgainstBaseURL:NO];
+    c.queryItems = @[[NSURLQueryItem queryItemWithName:@"token" value:self.launchToken]];
+    return c.URL;
+}
+
+/// dsh web 就绪后会打印 "<label>: http://127.0.0.1:<port>/?token=<token>"。
+/// 取出 token，并在写进日志前把它遮掉（日志可能被截图分享）。
+- (NSString *)captureLaunchTokenFromLine:(NSString *)line generation:(NSUInteger)generation {
+    static NSRegularExpression *re;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        re = [NSRegularExpression regularExpressionWithPattern:@"https?://(?:127\\.0\\.0\\.1|localhost):\\d+/\\S*?[?&]token=([A-Za-z0-9_\\-]+)"
+                                                       options:0 error:nil];
+    });
+    NSTextCheckingResult *m = [re firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
+    if (m == nil || m.numberOfRanges < 2)
+        return line;
+    NSRange tr = [m rangeAtIndex:1];
+    NSString *token = [line substringWithRange:tr];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (generation != self.launchGeneration)
+            return;
+        self.launchToken = token;
+        [NSNotificationCenter.defaultCenter postNotificationName:DSHHarnessStateDidChangeNotification object:self];
+    });
+    return [line stringByReplacingCharactersInRange:tr withString:@"••••••"];
 }
 
 - (void)setState:(DSHHarnessState)state {
@@ -158,6 +191,7 @@ NSString *DSHHarnessStateName(DSHHarnessState state) {
     }
     self.port = port;
     self.lastError = nil;
+    self.launchToken = nil;
     self.lastLaunchAt = NSDate.date;
     self.state = DSHHarnessStateStarting;
 
@@ -170,7 +204,9 @@ NSString *DSHHarnessStateName(DSHHarnessState state) {
                                     arguments:@[]
                                   environment:env
                                          line:^(NSString *line, BOOL isStdErr) {
-        [weakSelf.log append:line];
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        [strongSelf.log append:[strongSelf captureLaunchTokenFromLine:line generation:generation]];
     } exit:^(int exitCode) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf processExitedWithCode:exitCode generation:generation];
