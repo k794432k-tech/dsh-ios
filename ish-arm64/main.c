@@ -8,10 +8,16 @@
 #include <unistd.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <sys/sysctl.h>   // [T-ish-cli-memory-governor] hw.memsize
 #include "kernel/calls.h"
+#include "kernel/mm.h"    // [T-ish-cli-memory-governor] ish_set_memory_status
 #include "kernel/task.h"
 #include "emu/cpu.h"
 #include "emu/tlb.h"
+#include "fs/xnet.h"
+#define ISH_INTERNAL
+#include "fs/fake.h"
+#undef ISH_INTERNAL
 #include "xX_main_Xx.h"
 
 // Thread-local JIT recovery state (defined in asbestos.c)
@@ -29,11 +35,50 @@ extern __thread volatile int jit_crash_count;
 extern void jit_crash_trampoline(void);
 #endif
 
-// cpu-offsets.h values needed by crash handler
-#define CRASH_CPU_pc 272
-#define CRASH_CPU_segfault_addr 832
-#define CRASH_CPU_segfault_was_write 840
-#define CRASH_LOCAL_jit_exit_sp 920
+// Field offsets needed by the JIT crash handler.
+//
+// These were previously hand-copied integer literals, and three of the four had
+// drifted from the structs they describe (segfault_addr 832 vs 840,
+// segfault_was_write 840 vs 848, jit_exit_sp 920 vs 936). The jit_exit_sp error
+// is the damaging one: offset 920 lands on `fiber_frame.value[3]`, the crosspage
+// scratch buffer, so recovery restored SP from leftover guest data (or 0) and
+// `fiber_exit`'s first instruction — `ldr lr, [sp, #0x60]` — faulted. That is
+// the `fiber_exit + 0` <- `handle_miss_… + 4` crash signature, including the
+// literal `KERN_INVALID_ADDRESS at 0x60` seen when the buffer happened to be 0.
+//
+// Derive them from the actual types instead. main.c already includes both
+// headers, so offsetof cannot drift; a struct-layout change now updates these
+// automatically rather than silently corrupting recovery.
+#include <stddef.h>
+#include "asbestos/frame.h"
+#ifdef ISH_JIT
+#include "asbestos/guest-arm64/jit.h"
+#endif
+#define CRASH_CPU_pc                offsetof(struct cpu_state, pc)
+#define CRASH_CPU_segfault_addr     offsetof(struct cpu_state, segfault_addr)
+#define CRASH_CPU_segfault_was_write offsetof(struct cpu_state, segfault_was_write)
+#define CRASH_LOCAL_jit_exit_sp     offsetof(struct fiber_frame, jit_exit_sp)
+
+// The gadgets reach the same fields through cpu-offsets.h, which meson
+// generates from these structs. Tie the two views together so a future layout
+// change can never leave the C recovery path and the assembly disagreeing --
+// silent disagreement is exactly how the literals above went stale.
+#include "cpu-offsets.h"
+static_assert(CRASH_CPU_pc                 == CPU_pc,                 "cpu-offsets drift: pc");
+static_assert(CRASH_CPU_segfault_addr      == CPU_segfault_addr,      "cpu-offsets drift: segfault_addr");
+static_assert(CRASH_CPU_segfault_was_write == CPU_segfault_was_write, "cpu-offsets drift: segfault_was_write");
+static_assert(CRASH_LOCAL_jit_exit_sp      == LOCAL_jit_exit_sp,      "cpu-offsets drift: jit_exit_sp");
+
+// [ish#42] Seconds the non-JIT crash report may take before the process exits
+// anyway: the report must never be what keeps a crashed process alive.
+#define CRASH_REPORT_TIMEOUT_S 3
+
+static void crash_report_timeout(int sig) {
+    (void) sig;
+    static const char msg[] = "\n=== HOST CRASH: report timed out, exiting ===\n";
+    write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    _exit(139);
+}
 
 static void crash_handler(int sig, siginfo_t *info, void *ctx) {
 #if defined(__aarch64__) && defined(GUEST_ARM64)
@@ -42,6 +87,10 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
     // This avoids the overhead of _setjmp on every block entry.
     if ((sig == SIGSEGV || sig == SIGBUS) && in_jit) {
         ucontext_t *uc = (ucontext_t *)ctx;
+#ifdef ISH_JIT
+        // Pinned guest registers live only in host registers inside native code.
+        jit_crash_sync(uc);
+#endif
 
         // _cpu is in x1 — pointer to cpu_state within fiber_frame
         uint64_t cpu_ptr = uc->uc_mcontext->__ss.__x[1];
@@ -63,9 +112,13 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
         uint64_t esr = uc->uc_mcontext->__es.__esr;
         int was_write = (esr & 0x40) != 0;
 
-        // Write crash info directly to cpu_state via _cpu pointer
-        *(uint64_t *)(cpu_ptr + CRASH_CPU_segfault_addr) = guest_addr;
-        *(int *)(cpu_ptr + CRASH_CPU_segfault_was_write) = was_write;
+        // Write crash info directly to cpu_state via _cpu pointer.
+        // Each store must match the field's real width: segfault_was_write is a
+        // `bool`, and the previous `*(int *)` store wrote 4 bytes over it and the
+        // padding before `trapno`. The generated gadgets use `strb` for the same
+        // field, so 1 byte is the correct width on both sides.
+        *(addr_t *)(cpu_ptr + CRASH_CPU_segfault_addr) = guest_addr;
+        *(bool *)(cpu_ptr + CRASH_CPU_segfault_was_write) = (bool)was_write;
         // Restore guest PC to block start for re-execution
         *(uint64_t *)(cpu_ptr + CRASH_CPU_pc) = (uint64_t)jit_saved_pc;
 
@@ -88,7 +141,22 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
     }
 #endif
 
-    // Non-JIT crash: dump state and exit
+    // Non-JIT crash: dump state and exit.
+    //
+    // [ish#42] Arm a watchdog first. The report below symbolizes frames with
+    // backtrace_symbols_fd -> dladdr, which is not async-signal-safe; with a
+    // smashed stack (a 16 KB command line overrunning argv_copy put
+    // 0x616161616161 in main's return address) dladdr spun inside dyld
+    // forever and the crashed CLI never exited.
+    struct sigaction watchdog = {0};
+    watchdog.sa_handler = crash_report_timeout;
+    sigaction(SIGALRM, &watchdog, NULL);
+    sigset_t alrm;
+    sigemptyset(&alrm);
+    sigaddset(&alrm, SIGALRM);
+    sigprocmask(SIG_UNBLOCK, &alrm, NULL);
+    alarm(CRASH_REPORT_TIMEOUT_S);
+
     char buf[512];
     int len;
     ucontext_t *uc = (ucontext_t *)ctx;
@@ -108,8 +176,43 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
 #endif
     void *bt[20];
     int n = backtrace(bt, 20);
-    backtrace_symbols_fd(bt, n, STDERR_FILENO);
+    // Symbolize frames up to the first one that cannot be a return address;
+    // past a smashed frame the chain is garbage, so print the rest raw
+    // instead of handing it to dladdr.
+    int good = 0;
+    while (good < n) {
+        uintptr_t a = (uintptr_t) bt[good];
+#ifdef __aarch64__
+        if (a == 0 || (a & 3) != 0) // an arm64 return address is 4-byte aligned
+            break;
+#else
+        if (a == 0)
+            break;
+#endif
+        good++;
+    }
+    backtrace_symbols_fd(bt, good, STDERR_FILENO);
+    for (int i = good; i < n; i++) {
+        len = snprintf(buf, sizeof(buf), "%-3d ??? 0x%016lx (not a code address)\n", i, (unsigned long) (uintptr_t) bt[i]);
+        write(STDERR_FILENO, buf, len);
+    }
     _exit(139);
+}
+
+// [ish#42] Append "name=value" and its NUL to the NUL-separated list in
+// envp[cap], keeping room for the list's final NUL; an entry that does not fit
+// is left out. The previous `p += snprintf(...) + 1` advanced p by the length
+// it WANTED to write, so a long host TERM pushed p past the buffer and the
+// next `sizeof(envp) - p` wrapped around to a huge size.
+static size_t envp_put(char *envp, size_t cap, size_t p, const char *name, const char *value) {
+    size_t nlen = strlen(name), vlen = strlen(value);
+    size_t need = nlen + 1 + vlen + 1;
+    if (p + need + 1 > cap)
+        return p;
+    memcpy(envp + p, name, nlen);
+    envp[p + nlen] = '=';
+    memcpy(envp + p + nlen + 1, value, vlen + 1);
+    return p + need;
 }
 
 static struct termios saved_termios;
@@ -282,6 +385,115 @@ void *poll_fn(void *arg) {
     return NULL;
 }
 
+// [T-ish-cli-memory-governor] Host memory feed for the CLI.
+//
+// Mirrors ISHKernel.m's ish_memory_governor_tick: report the process's physical
+// footprint and the remaining allowance, and let the kernel's state machine own
+// the BRAKE/OK decision. Two deliberate differences from iOS:
+//
+//   * there is no jetsam line on macOS, so the "limit" is host physical RAM
+//     rather than footprint + os_proc_available_memory();
+//   * a 250ms dispatch timer would drag libdispatch into a build that does not
+//     otherwise need it, so this is a plain detached pthread on the same
+//     cadence. The kernel's >2s staleness rule still fails closed if it dies.
+static uint64_t ish_cli_phys_footprint(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
+        return 0;
+    return (uint64_t) info.phys_footprint;
+}
+
+static uint64_t ish_cli_host_ram(void) {
+    // hw.memsize is the machine's physical RAM; on a CLI host that is the only
+    // honest ceiling available (no per-process allowance exists).
+    uint64_t bytes = 0;
+    size_t len = sizeof(bytes);
+    if (sysctlbyname("hw.memsize", &bytes, &len, NULL, 0) != 0)
+        return 0;
+    return bytes;
+}
+
+static void ish_cli_memory_governor_tick(void) {
+    uint64_t ram = ish_cli_host_ram();
+    uint64_t footprint = ish_cli_phys_footprint();
+    if (ram == 0 || footprint == 0)
+        return; // couldn't measure — staleness rule handles a dead feed
+    // Leave a slice of RAM to the rest of the system rather than letting the
+    // guest believe every byte is its own; the guest share matches the 0.8 the
+    // iOS side uses for the same reason.
+    uint64_t limit = (uint64_t)((double)ram * 0.8);
+    uint64_t avail = limit > footprint ? limit - footprint : 0;
+    ish_set_memory_status(limit, avail, false);
+}
+
+static void *ish_cli_memory_governor_thread(void *arg) {
+    (void) arg;
+    for (;;) {
+        ish_cli_memory_governor_tick();
+        usleep(250 * 1000);
+    }
+    return NULL;
+}
+
+static void ish_cli_memory_governor_start(void) {
+    // Prime the feed BEFORE the guest boots. The first allocations happen
+    // during exec of init, long before a 250ms tick would land, and until the
+    // feed exists the kernel is still on the legacy ledger.
+    ish_cli_memory_governor_tick();
+    pthread_t t;
+    if (pthread_create(&t, NULL, ish_cli_memory_governor_thread, NULL) == 0)
+        pthread_detach(t);
+}
+
+static char test_hook_guest[4096];
+static char test_hook_host[4096];
+
+static bool test_hook_prefix_match(const char *path, const char *prefix, const char **tail) {
+    size_t n = strlen(prefix);
+    if (strncmp(path, prefix, n) != 0 || (path[n] != '/' && path[n] != '\0'))
+        return false;
+    *tail = path + n;
+    return true;
+}
+
+static bool test_hook_translate(const char *guest_path, uint64_t fs_context,
+                                char *out, size_t out_size) {
+    (void) fs_context;
+    const char *tail;
+    if (!test_hook_prefix_match(guest_path, test_hook_guest, &tail))
+        return false;
+    snprintf(out, out_size, "%s%s", test_hook_host, tail);
+    return true;
+}
+
+static bool test_hook_reverse(const char *host_path, char *out, size_t out_size) {
+    const char *tail;
+    if (!test_hook_prefix_match(host_path, test_hook_host, &tail))
+        return false;
+    snprintf(out, out_size, "%s%s", test_hook_guest, tail);
+    return true;
+}
+
+static void test_path_hook_install(const char *spec) {
+    if (spec == NULL)
+        return;
+    const char *eq = strchr(spec, '=');
+    if (eq == NULL || eq == spec || spec[0] != '/') {
+        fprintf(stderr, "ISH_TEST_PATH_HOOK: expected /guest/prefix=/host/dir\n");
+        return;
+    }
+    snprintf(test_hook_guest, sizeof(test_hook_guest), "%.*s", (int) (eq - spec), spec);
+    // F_GETPATH reports the resolved path (/tmp -> /private/tmp), so the
+    // reverse hook has to compare against the same spelling.
+    if (realpath(eq + 1, test_hook_host) == NULL) {
+        fprintf(stderr, "ISH_TEST_PATH_HOOK: cannot resolve %s\n", eq + 1);
+        return;
+    }
+    fakefs_set_path_translate_hook(test_hook_translate);
+    fakefs_set_path_reverse_hook(test_hook_reverse);
+}
+
 int main(int argc, char *const argv[]) {
     ish_signpost_init();
     atexit(dump_pc_hist);
@@ -323,6 +535,20 @@ int main(int argc, char *const argv[]) {
         }
     }
 
+    // Transparent forwarding (fs/xnet.h), for tests: the app configures it
+    // through the API instead.
+    {
+        const char *xc = getenv("ISH_XNET_CONFIG");
+        if (xc != NULL && ish_xnet_load_file(xc) < 0)
+            fprintf(stderr, "ISH_XNET_CONFIG: cannot load %s\n", xc);
+    }
+
+    // Path-translate hook (fs/fake.h), for tests: ISH_TEST_PATH_HOOK=
+    // <guest prefix>=<host dir> routes that guest subtree to the host dir
+    // the way the app routes /var/minis/workspace per session, so fakefs's
+    // hook-routed paths can be exercised from the CLI. Needs a -f rootfs.
+    test_path_hook_install(getenv("ISH_TEST_PATH_HOOK"));
+
     // Microbench helper: on SIGTERM/SIGINT, dump stats then _exit. This
     // bypasses the normal halt_system path which doesn't trigger when
     // ish is killed externally during an infinite-loop guest workload.
@@ -359,15 +585,35 @@ int main(int argc, char *const argv[]) {
     sigaction(SIGTRAP, &sa, NULL);
     char envp[512] = {0};
     size_t p = 0;
-    if (getenv("TERM")) {
-        const char *term = getenv("TERM");
-        p += snprintf(envp + p, sizeof(envp) - p, "TERM=%s", term) + 1;
-    }
-    p += snprintf(envp + p, sizeof(envp) - p, "HOME=/root") + 1;
-    p += snprintf(envp + p, sizeof(envp) - p, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") + 1;
+    if (getenv("TERM"))
+        p = envp_put(envp, sizeof(envp), p, "TERM", getenv("TERM"));
+    p = envp_put(envp, sizeof(envp), p, "HOME", "/root");
+    p = envp_put(envp, sizeof(envp), p, "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
 #ifdef GUEST_ARM64
-    p += snprintf(envp + p, sizeof(envp) - p, "PYTHONMALLOC=malloc") + 1;
+    p = envp_put(envp, sizeof(envp), p, "PYTHONMALLOC", "malloc");
 #endif
+    // [T-ish-cli-memory-governor] Put the CLI on the same memory governor the
+    // iOS app uses, instead of leaving it on the legacy compile-time ledger.
+    //
+    // mm.h's contract: "Builds whose host never calls the setter (tests, Linux
+    // CLI) never enter footprint mode and keep the legacy ledger cap
+    // unchanged." That ceiling is ANON_MMAP_LIMIT_PAGES = 131072 pages, and the
+    // ledger charges COMMITMENT — every page an mmap reserves, whether or not
+    // it is ever touched. Node commits a multi-hundred-MB V8 cage at startup
+    // while dirtying single-digit MB (measured on device: heapUsed 3.4 MB,
+    // heapTotal 4.6 MB), so it books ~164k pages against a 131k ceiling and
+    // dies with "Fatal process out of memory: NewArray" before running a line
+    // of JS. Four node cases in the 266-package suite fail for exactly this
+    // reason, and they fail on the CLI only — the app installs a real limit and
+    // enters footprint mode, where admission is decided by measured physical
+    // footprint rather than by modelled commitment.
+    //
+    // So feed the same two numbers here. On macOS there is no
+    // os_proc_available_memory(); the equivalent honest pair is the host's
+    // physical RAM as the ceiling and (ceiling - our own footprint) as the
+    // headroom, which is what a CLI process actually has to play with.
+    ish_cli_memory_governor_start();
+
     int err = xX_main_Xx(argc, argv, envp);
     if (err < 0) {
         fprintf(stderr, "xX_main_Xx: %s\n", strerror(-err));

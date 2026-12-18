@@ -1,9 +1,13 @@
 #include <string.h>
+#include "util/verbosetrace.h"
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <sys/mman.h>
@@ -48,6 +52,12 @@ static int open_flags_real_from_fake(int flags) {
     if (flags & O_TRUNC_) real_flags |= O_TRUNC;
     if (flags & O_APPEND_) real_flags |= O_APPEND;
     if (flags & O_NONBLOCK_) real_flags |= O_NONBLOCK;
+    if (flags & O_NOFOLLOW_) real_flags |= O_NOFOLLOW;
+    /* O_DIRECTORY is deliberately not forwarded: generic_openat() already
+     * enforces ENOTDIR against the guest's view of the type, and Darwin's
+     * open() has no O_DIRECTORY. O_PATH/O_DIRECT have no Darwin equivalent
+     * either (F_NOCACHE is the closest to O_DIRECT and is advisory), so they
+     * stay guest-side only. */
     return real_flags;
 }
 
@@ -61,6 +71,7 @@ static int open_flags_fake_from_real(int flags) {
     if (flags & O_TRUNC) fake_flags |= O_TRUNC_;
     if (flags & O_APPEND) fake_flags |= O_APPEND_;
     if (flags & O_NONBLOCK) fake_flags |= O_NONBLOCK_;
+    if (flags & O_NOFOLLOW) fake_flags |= O_NOFOLLOW_;
     return fake_flags;
 }
 
@@ -110,6 +121,9 @@ struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mod
 int realfs_close(struct fd *fd) {
     if (fd->dir != NULL)
         closedir(fd->dir);
+    int proxy = atomic_load(&fd->flock_proxy);
+    if (proxy != 0)
+        close(proxy - 1);   // drops this description's flock, like closing the file would
     int err = close(fd->real_fd);
     if (err < 0)
         return errno_map();
@@ -163,11 +177,46 @@ int realfs_fstat(struct fd *fd, struct statbuf *fake_stat) {
     return 0;
 }
 
+// The SIGUSR1 that delivers a guest signal interrupts a blocking host read
+// or write with EINTR. Retrying then swallows the signal: a reader blocked on
+// an idle pipe ignored SIGKILL, and every .NET process exit waited out the
+// exit_group safety valve for its debugger thread. Give up when a guest
+// signal is pending (read/write restart under SA_RESTART); retry otherwise.
+bool realfs_eintr_retry(void) {
+    if (current == NULL || current->sighand == NULL)
+        return true;
+    int saved_errno = errno;   // callers still test and map errno
+    lock(&current->sighand->lock);
+    bool pending = !!(current->pending & ~current->blocked);
+    unlock(&current->sighand->lock);
+    errno = saved_errno;
+    return !pending;
+}
+
+// A host read cut short by EINTR with a guest signal pending. Linux looks
+// for data before it looks for signals, so a pipe or socket that already has
+// bytes (or its EOF) returns them: a writer that writes and then exits must
+// not have its SIGCHLD turn the reader's read into EINTR. Only reads that
+// cannot block are tried. Returns the read's result, or -1 with errno EINTR
+// when nothing is ready.
+ssize_t realfs_read_ready(int real_fd, void *buf, size_t bufsize) {
+    int avail = 0;
+    if (ioctl(real_fd, FIONREAD, &avail) == 0 && avail > 0)
+        return read(real_fd, buf, bufsize < (size_t) avail ? bufsize : (size_t) avail);
+    struct pollfd p = {.fd = real_fd, .events = POLLIN};
+    if (avail == 0 && poll(&p, 1, 0) == 1 && (p.revents & POLLHUP))
+        return 0;
+    errno = EINTR;
+    return -1;
+}
+
 ssize_t realfs_read(struct fd *fd, void *buf, size_t bufsize) {
     ssize_t res;
     do {
         res = read(fd->real_fd, buf, bufsize);
-    } while (res < 0 && errno == EINTR);
+    } while (res < 0 && errno == EINTR && realfs_eintr_retry());
+    if (res < 0 && errno == EINTR)
+        res = realfs_read_ready(fd->real_fd, buf, bufsize);
     if (res < 0)
         return errno_map();
     return res;
@@ -177,7 +226,7 @@ ssize_t realfs_write(struct fd *fd, const void *buf, size_t bufsize) {
     ssize_t res;
     do {
         res = write(fd->real_fd, buf, bufsize);
-    } while (res < 0 && errno == EINTR);
+    } while (res < 0 && errno == EINTR && realfs_eintr_retry());
     if (res < 0)
         return errno_map();
     return res;
@@ -292,6 +341,17 @@ int realfs_poll(struct fd *fd) {
     // https://github.com/apple/darwin-xnu/blob/a449c6a3b8014d9406c2ddbdc81795da24aa7443/bsd/kern/sys_generic.c#L1856
     if (p.revents & POLLHUP)
         p.revents |= POLLOUT;
+    // An empty pipe whose writers are gone is POLLIN|POLLHUP here but only
+    // POLLHUP on Linux. CoreCLR's PAL worker waits for exactly that bare
+    // POLLHUP at shutdown; given POLLIN it spun in ppoll until the 2 s
+    // shutdown timeout, on every .NET process exit.
+    if ((p.revents & (POLLIN | POLLHUP)) == (POLLIN | POLLHUP)) {
+        struct stat st;
+        int avail;
+        if (fstat(fd->real_fd, &st) == 0 && S_ISFIFO(st.st_mode) &&
+                ioctl(fd->real_fd, FIONREAD, &avail) == 0 && avail == 0)
+            p.revents &= ~POLLIN;
+    }
     // apparently you can sometimes get POLLPRI on a pipe??? please ignore how much of a mess this condition is
     if (is_adhoc_fd(fd) && S_ISFIFO(fd->stat.mode))
         p.revents &= ~POLLPRI;
@@ -411,12 +471,13 @@ int realfs_getpath(struct fd *fd, char *buf) {
      * Detect and translate back to the Linux path. */
     char linux_path[MAX_PATH];
     if (fakefs_bind_mount_resolve_path(buf, linux_path, sizeof(linux_path))) {
-        if (strstr(buf, "minis") != NULL)
+        /* [T-ios-log-verbose-tier] Per-resolve trace; see util/verbosetrace.h. */
+        if (ish_verbose_trace_enabled && strstr(buf, "minis") != NULL)
             fprintf(stderr, "realfs_getpath: bind_mount_resolve OK: \"%s\" -> \"%s\"\n", buf, linux_path);
         strlcpy(buf, linux_path, MAX_PATH);
         return 0;
     }
-    if (strstr(buf, "minis") != NULL)
+    if (ish_verbose_trace_enabled && strstr(buf, "minis") != NULL)
         fprintf(stderr, "realfs_getpath: bind_mount_resolve MISS: F_GETPATH=\"%s\" source=\"%s\"\n", buf, fd->mount->source);
 
     if (strcmp(fd->mount->source, "/") != 0 || strcmp(buf, "/") == 0) {
@@ -584,13 +645,130 @@ int realfs_mkdir(struct mount *mount, const char *path, mode_t_ mode) {
     return 0;
 }
 
+// [T-ish-flock-proxy] A guest flock() must not lock the real file: on iOS
+// the rootfs lives in the App Group container, and runningboard kills a
+// suspended app that still holds a lock outside its own data container
+// (0xdead10cc "locked files not in allowed directories"). codex holds a flock
+// on ~/.codex/tmp/arg0/*/.lock for its whole run, so iSH died every time it
+// went to the background during `codex login`. Lock a stand-in file in the
+// app's private temp directory instead, one per real (dev, inode), opened once
+// per open file description: host flock() semantics between descriptions,
+// processes, fork and close stay exactly the same.
+static char flock_dir[PATH_MAX];
+// Set when no directory for the proxy files could be made usable. flock() then
+// locks the real file for the whole process (see realfs_flock).
+static _Atomic int flock_proxy_dir_broken;
+
+// Try `base` as the directory holding the proxy files. Returns 1 and records it
+// in flock_dir when it exists or was created and is really a directory.
+static int flock_proxy_dir_use(const char *base) {
+    if (base == NULL || *base == '\0')
+        return 0;
+    char buf[PATH_MAX];
+    if (snprintf(buf, sizeof(buf), "%s/ish-flock", base) >= (int) sizeof(buf))
+        return 0;
+    if (mkdir(buf, 0700) < 0 && errno != EEXIST)
+        return 0;   // ENOENT (missing parent), EACCES, EROFS, ENOSPC, ...
+    struct stat st;
+    if (stat(buf, &st) < 0 || !S_ISDIR(st.st_mode))
+        return 0;
+    memcpy(flock_dir, buf, sizeof(flock_dir));
+    return 1;
+}
+
+static void flock_proxy_dir_init(void) {
+    // Every candidate is verified: TMPDIR may be unset (a process started from a
+    // background context gets no environment at all) or may name a directory the
+    // sandbox does not let us write, and blindly falling back to /tmp puts
+    // ish-flock somewhere iOS refuses to create it. That left every flock()
+    // failing with ENOENT, which apk reports as
+    // "Unable to lock database: No such file or directory".
+    if (flock_proxy_dir_use(getenv("TMPDIR")))
+        return;
+#if defined(__APPLE__)
+    char buf[PATH_MAX];
+    if (confstr(_CS_DARWIN_USER_TEMP_DIR, buf, sizeof(buf)) > 0
+            && flock_proxy_dir_use(buf))
+        return;
+#endif
+    if (flock_proxy_dir_use("/tmp"))
+        return;
+    flock_dir[0] = '\0';
+}
+
+// iOS purges an app's temporary directory while the app is running, taking
+// ish-flock with it. pthread_once would keep handing out a path that no longer
+// exists, so put the directory back when a proxy file cannot be opened.
+static void flock_proxy_dir_recreate(void) {
+    if (flock_dir[0] != '\0')
+        mkdir(flock_dir, 0700);
+}
+
+static const char *flock_proxy_dir(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, flock_proxy_dir_init);
+    return flock_dir;
+}
+
+static int flock_proxy_fd(struct fd *fd) {
+    int have = atomic_load(&fd->flock_proxy);
+    if (have != 0)
+        return have - 1;
+    struct stat st;
+    if (fstat(fd->real_fd, &st) < 0)
+        return -1;
+    const char *dir = flock_proxy_dir();
+    if (dir[0] == '\0') {
+        atomic_store(&flock_proxy_dir_broken, 1);
+        errno = ENOENT;
+        return -1;
+    }
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%llx-%llx", dir,
+             (unsigned long long) st.st_dev, (unsigned long long) st.st_ino);
+    int pfd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (pfd < 0 && errno == ENOENT) {
+        flock_proxy_dir_recreate();
+        pfd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (pfd < 0 && errno == ENOENT)
+            atomic_store(&flock_proxy_dir_broken, 1);
+    }
+    if (pfd < 0)
+        return -1;
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&fd->flock_proxy, &expected, pfd + 1)) {
+        close(pfd);   // another thread of this description got there first
+        return expected - 1;
+    }
+    return pfd;
+}
+
 int realfs_flock(struct fd *fd, int operation) {
     int real_op = 0;
     if (operation & LOCK_SH_) real_op |= LOCK_SH;
     if (operation & LOCK_EX_) real_op |= LOCK_EX;
     if (operation & LOCK_UN_) real_op |= LOCK_UN;
     if (operation & LOCK_NB_) real_op |= LOCK_NB;
-    return flock(fd->real_fd, real_op);
+    int pfd = flock_proxy_fd(fd);
+    if (pfd < 0 && atomic_load(&flock_proxy_dir_broken)) {
+        // No usable directory for the proxies. Locking the real file risks the
+        // 0xdead10cc kill this proxy exists to avoid, but a process where every
+        // flock() fails breaks apk and anything else that locks, so fall back to
+        // upstream behaviour (consistently, for the whole process).
+        pfd = fd->real_fd;
+    }
+    if (pfd < 0)
+        return errno_map();
+    // A blocking LOCK_EX/LOCK_SH waits in the host: the SIGUSR1 that
+    // delivers a guest signal ends it with EINTR, which the guest gets only
+    // if a signal is really pending.
+    int res;
+    do {
+        res = flock(pfd, real_op);
+    } while (res < 0 && errno == EINTR && realfs_eintr_retry());
+    if (res < 0)
+        return errno_map();
+    return 0;
 }
 
 int realfs_statfs(struct mount *mount, struct statfsbuf *stat) {

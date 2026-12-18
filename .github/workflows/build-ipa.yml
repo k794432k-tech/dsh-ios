@@ -117,6 +117,14 @@ jobs:
         with:
           node-version: 24
 
+      - name: Regenerate DSH.xcodeproj from the vendored iSH project
+        run: |
+          set -euo pipefail
+          gem install --user-install --no-document xcodeproj
+          export PATH="$(ruby -e 'print Gem.user_dir')/bin:$PATH"
+          ruby scripts/gen-xcode-project.rb
+          git status --short DSH.xcodeproj | head
+
       - name: Build app (unsigned)
         run: |
           set -euo pipefail

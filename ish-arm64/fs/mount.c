@@ -4,6 +4,7 @@
 #include "kernel/fs.h"
 #include "fs/path.h"
 #include "fs/real.h"
+#include "fs/netfs.h"
 
 #define MAX_FILESYSTEMS 10
 static const struct fs_ops *filesystems[MAX_FILESYSTEMS] = {
@@ -11,6 +12,8 @@ static const struct fs_ops *filesystems[MAX_FILESYSTEMS] = {
     &procfs,
     &devptsfs,
     &tmpfs,
+    // [T-netfs-host-call] Registered always, used only when the host mounts one.
+    &netfs,
 };
 
 void fs_register(const struct fs_ops *fs) {
@@ -123,6 +126,7 @@ int do_mount(const struct fs_ops *fs, const char *source, const char *point, con
             break;
     }
     list_add_before(&mount->mounts, &new_mount->mounts);
+    path_cache_invalidate();
 
     // Invalidate all mount caches
     global_mount_version++;
@@ -137,6 +141,7 @@ int mount_remove(struct mount *mount) {
     if (mount->fs->umount)
         mount->fs->umount(mount);
     list_remove(&mount->mounts);
+    path_cache_invalidate();
     free((void *) mount->info);
     free((void *) mount->source);
     free((void *) mount->point);

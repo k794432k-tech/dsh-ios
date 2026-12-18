@@ -24,6 +24,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "asbestos/gen.h"
+#ifdef ISH_JIT
+#include "asbestos/guest-arm64/jit.h"
+#endif
 #include "emu/arch/arm64/decode.h"
 #include "emu/interrupt.h"
 
@@ -275,6 +278,7 @@ extern void gadget_dup_elem_vec(void);     // DUP Vd.<T>, Vn.<Ts>[idx] (element 
 extern void gadget_dup_elem_scalar(void);  // DUP <V>d, Vn.<T>[idx] (element to scalar)
 extern void gadget_ins_elem_vec(void);     // INS Vd.<T>[idx1], Vn.<T>[idx2] (element to element)
 extern void gadget_mov_v_to_gpr(void);     // MOV Xd, Vn.D[0]
+extern void gadget_smov_vec_to_gpr(void);  // SMOV Wd/Xd, Vn.<T>[idx]
 extern void gadget_umov_vec_to_gpr(void);  // UMOV/MOV Wd, Vn.<T>[idx]
 extern void gadget_ins_gpr_to_vec_s(void); // MOV Vd.S[idx], Wn (INS from GPR)
 extern void gadget_ins_gpr_to_vec_d(void); // MOV Vd.D[idx], Xn (INS from GPR)
@@ -552,6 +556,9 @@ extern void gadget_fcvtps_int_vec(void);   // FCVTPS (toward +inf, signed)
 extern void gadget_fcvtpu_int_vec(void);   // FCVTPU (toward +inf, unsigned)
 extern void gadget_fcvtas_int_vec(void);   // FCVTAS (ties away, signed)
 extern void gadget_fcvtau_int_vec(void);   // FCVTAU (ties away, unsigned)
+extern void gadget_fcvtn_vec(void);        // FCVTN/FCVTN2 (narrow: 4S->4H, 2D->2S)
+extern void gadget_fcvtl_vec(void);        // FCVTL/FCVTL2 (widen: 4H->4S, 2S->2D)
+extern void gadget_fcvtxn_vec(void);       // FCVTXN/FCVTXN2 (narrow 2D->2S, round to odd)
 extern void gadget_frintn_vec_vec(void);   // FRINTN (round to nearest, ties to even)
 extern void gadget_frinta_vec_vec(void);   // FRINTA (round to nearest, ties away)
 extern void gadget_frintp_vec_vec(void);   // FRINTP (round toward +inf)
@@ -571,15 +578,6 @@ extern void gadget_fneg_vec_vec(void);     // FNEG Vd, Vn (vector negate)
 extern void gadget_fsqrt_vec_vec(void);    // FSQRT Vd, Vn (vector square root)
 extern void gadget_frecpe_vec_vec(void);   // FRECPE Vd, Vn (vector reciprocal estimate)
 extern void gadget_frsqrte_vec_vec(void);  // FRSQRTE Vd, Vn (vector rsqrt estimate)
-// Vector FP widening/narrowing conversions
-extern void gadget_fcvtl_vec(void);        // FCVTL{2} Vd.4S/2D, Vn.4H/8H/2S/4S
-extern void gadget_fcvtn_vec(void);        // FCVTN{2} Vd.4H/8H/2S/4S, Vn.4S/2D
-extern void gadget_fcvtxn_vec(void);       // FCVTXN{2} Vd.2S/4S, Vn.2D
-// Vector fixed-point conversions (shift-by-immediate class)
-extern void gadget_scvtf_fixpt_vec(void);  // SCVTF Vd, Vn, #fbits
-extern void gadget_ucvtf_fixpt_vec(void);  // UCVTF Vd, Vn, #fbits
-extern void gadget_fcvtzs_fixpt_vec(void); // FCVTZS Vd, Vn, #fbits
-extern void gadget_fcvtzu_fixpt_vec(void); // FCVTZU Vd, Vn, #fbits
 // Integer compare-with-zero
 extern void gadget_cmeq_zero_vec(void);    // CMEQ Vd, Vn, #0
 
@@ -829,6 +827,7 @@ extern void gadget_atomic_casp32(void);
 
 // Memory barrier (DMB ISH) for acquire/release semantics
 extern void gadget_dmb(void);
+extern void gadget_dc_zva(void);          // DC ZVA: zero a 64-byte block
 extern void gadget_ic_ivau(void);          // IC IVAU: invalidate translated code for a page (SMC)
 
 // Load/store pair gadgets
@@ -886,15 +885,28 @@ extern void gadget_fused_subs_reg_bcond_le(void);
 
 static void gen(struct gen_state *state, unsigned long thing) {
     assert(state->size <= state->capacity);
+    // Once the buffer has failed to grow, stop writing. The remaining gadgets
+    // for this instruction are dropped, but the block is discarded wholesale by
+    // fiber_block_compile(), so a half-emitted stream is never executed.
+    if (state->oom)
+        return;
     if (state->size >= state->capacity) {
-        state->capacity *= 2;
+        unsigned new_capacity = state->capacity * 2;
         struct fiber_block *new_block = realloc(state->block,
-                sizeof(*new_block) + state->capacity * sizeof(unsigned long));
+                sizeof(*new_block) + new_capacity * sizeof(unsigned long));
         if (new_block == NULL) {
-            abort();
+            // Aborting here killed the entire app -- every guest thread, plus
+            // the Swift UI side -- because one guest process asked for more
+            // memory than was available. Record the failure instead and let the
+            // compile fail; the run loop raises INT_GPF, which kills only the
+            // guest process that could not be compiled. [T-ish-jit-oom-abort]
+            state->oom = true;
+            return;
         }
+        state->capacity = new_capacity;
         state->block = new_block;
     }
+    assert(state->size < state->capacity);
     state->block->code[state->size++] = thing;
 }
 
@@ -907,12 +919,21 @@ static void gen_interrupt(struct gen_state *state, int interrupt_type) {
     gen(state, interrupt_type);
 }
 
+static void gen_sxtw_in_place(struct gen_state *state, uint32_t r) {
+    if (r == 31)
+        return;  // XZR: the load discarded it
+    gen(state, (unsigned long) gadget_sbfm_fused);  // SXTW Xr, Wr = SBFM Xr, Xr, #0, #31
+    gen(state, 0 | (31 << 8) | (1ull << 16) | ((uint64_t) r << 20) | ((uint64_t) r << 28));
+}
+
 bool gen_start(addr_t addr, struct gen_state *state) {
     state->capacity = FIBER_BLOCK_INITIAL_CAPACITY;
     state->size = 0;
     state->ip = addr;
     state->last_insn = 0;
     state->b_follow_depth = 0;
+    state->oom = false;
+    state->units = false;
     for (int i = 0; i <= 1; i++) {
         state->jump_ip[i] = 0;
     }
@@ -923,6 +944,9 @@ bool gen_start(addr_t addr, struct gen_state *state) {
         return false;
     state->block = block;
     block->addr = addr;
+#ifdef ISH_JIT
+    jit_block_init(block);
+#endif
     return true;
 }
 
@@ -1002,7 +1026,9 @@ int gen_step(struct gen_state *state, struct tlb *tlb) {
     //   cbnz Xr, skip             ; still referenced → skip
     // On match, emit one gadget_decref and consume all five instructions. This is
     // the single hottest inlined pattern in _PyEval_EvalFrameDefault.
-    if ((insn & 0xffc00000) == 0xf9400000u &&         // LDR Xr, [Xobj, #imm]
+    // Not for the JIT, whose units take at most two instructions.
+    if (!state->units &&
+        (insn & 0xffc00000) == 0xf9400000u &&         // LDR Xr, [Xobj, #imm]
         ((insn >> 10) & 0xfff) == 0) {                // imm offset == 0
         uint32_t r   = insn & 0x1f;
         uint32_t obj = (insn >> 5) & 0x1f;
@@ -1044,7 +1070,9 @@ int gen_step(struct gen_state *state, struct tlb *tlb) {
     // The b.eq target is the instruction right after the str, so BOTH paths fall
     // through to the next opcode — no branch out of the block. This is the LOAD_FAST
     // / dup-ref hot path, dual of DECREF but with no dealloc branch (always fast).
-    if ((insn & 0xffc00000) == 0xb9400000u &&         // LDR Wr, [Xobj, #imm]
+    // Not for the JIT, whose units take at most two instructions.
+    if (!state->units &&
+        (insn & 0xffc00000) == 0xb9400000u &&         // LDR Wr, [Xobj, #imm]
         ((insn >> 10) & 0xfff) == 0) {                // imm offset == 0
         uint32_t r   = insn & 0x1f;
         uint32_t obj = (insn >> 5) & 0x1f;
@@ -1456,7 +1484,7 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
                         state->ip += 4;
                         gen(state, (unsigned long) gadget_fused_adrp_ldr64);
                         gen(state, ldr_rt | ((uint64_t)rd << 5) | ((uint64_t)ldr_offset << 16));
-                        gen(state, target & 0xffffffffffffULL);
+                        gen(state, target);
                         return 1;
                     }
                 }
@@ -1470,11 +1498,24 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
                         state->ip += 4;
                         gen(state, (unsigned long) gadget_fused_adrp_add);
                         gen(state, rd | ((uint64_t)add_imm12 << 8));
-                        gen(state, target & 0xffffffffffffULL);
+                        gen(state, target);
                         return 1;
                     }
                 }
             }
+        }
+
+        // ADR/ADRP is plain 64-bit arithmetic on the PC, not an address
+        // that must be valid: a JIT running in the guest (QEMU/Unicorn TCG)
+        // uses ADRP+ADD to materialize any constant within 4 GB of its code
+        // buffer, e.g. 0xFFFFFFFFF4BE74D7 from a buffer below 4 GB. A target
+        // that does not fit the 48-bit packed form goes through the fused
+        // ADRP+ADD gadget with imm12 = 0, which carries all 64 bits.
+        if ((target >> 48) != 0 && rd != 31) {
+            gen(state, (unsigned long) gadget_fused_adrp_add);
+            gen(state, rd);
+            gen(state, target);
+            return 1;
         }
 
         // Generate: store immediate to register
@@ -1601,7 +1642,8 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
         // Most common pair across CPython workloads (~4.5% of dispatches).
         // Conditions: 32-bit (sf=0), opc=0, rn!=31, rd!=31, follow-up CMP wd,#imm12
         // (sf=0, op=1, S=1, rd=31), follow-up B.cond with cond ∈ supported set.
-        if (opc == 0 && !sf && rn != 31 && rd != 31) {
+        // Not for the JIT, whose units take at most two instructions.
+        if (opc == 0 && !sf && rn != 31 && rd != 31 && !state->units) {
             uint32_t cmp_insn, br_insn;
             if (gen_peek_next_insn(state, &cmp_insn)) {
                 // CMP Wn, #imm12: SUBS WZR, Wn, #imm12  (32-bit, op=1, S=1, sh=0, rd=31, rn=rd_of_AND)
@@ -2002,9 +2044,22 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
                 gen(state, rn);
                 break;
             case 1:  // BLR
+#ifdef ISH_JIT
+                // [gadget][block_self_ptr][return_addr][return_cont][rn]: the
+                // first words match BL so an indirect call fills ret_cache too
+                // and its RET (gadget or native) stays out of the run loop.
+                gen(state, (unsigned long) gadget_branch_link_reg);
+                gen(state, 0);                                        // block self-pointer (gen_end)
+                gen(state, state->ip);                                // return address
+                gen(state, (unsigned long) state->ip | (1UL << 63));  // return continuation (chained)
+                gen(state, rn);
+                state->block_patch_ip = state->size - 4;
+                state->jump_ip[0] = state->size - 2;
+#else
                 gen(state, (unsigned long) gadget_branch_link_reg);
                 gen(state, rn);
                 gen(state, state->ip);  // return address
+#endif
                 break;
             case 2:  // RET
                 gen(state, (unsigned long) gadget_ret);
@@ -2062,6 +2117,16 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
             uint32_t rt = insn & 0x1f;
             gen(state, (unsigned long) gadget_ic_ivau);
             gen(state, rt);
+            return 1;
+        }
+
+        // DC ZVA (zero 64 bytes, the size DCZID_EL0 reports): d50b742x.
+        // Advertised because HotSpot can't run without it: it takes a DZP
+        // DCZID_EL0 as "enabled, block size 0" and fails generating stubs.
+        if ((insn & 0xffffffe0) == 0xd50b7420 && (insn & 0x1f) != 31) {
+            gen(state, (unsigned long) gadget_calc_addr_imm);
+            gen(state, insn & 0x1f);
+            gen(state, (unsigned long) gadget_dc_zva);
             return 1;
         }
 
@@ -2795,6 +2860,9 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
             return 0;
         }
 
+        // LDPSW (opc=01, L=1): the 32-bit pair load, then sign-extend both.
+        bool ldpsw = L && opc == 1;
+
         // Fused path for signed-offset mode (most common LDP/STP encoding)
         if (is_offset) {
             int16_t off16 = (int16_t)offset;
@@ -2812,6 +2880,10 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
                                    : (is64 ? gadget_stp64_imm : gadget_stp32_imm);
             gen(state, (unsigned long) gadget);
             gen(state, param);
+            if (ldpsw) {
+                gen_sxtw_in_place(state, rt);
+                gen_sxtw_in_place(state, rt2);
+            }
             return 1;
         }
 
@@ -2883,6 +2955,10 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
             // Pre-indexed: writeback calculated address
             gen(state, (unsigned long) gadget_writeback_addr);
             gen(state, rn);
+        }
+        if (ldpsw) {
+            gen_sxtw_in_place(state, rt);
+            gen_sxtw_in_place(state, rt2);
         }
 
         return 1;
@@ -3432,7 +3508,7 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
             lane = (Q << 3) | (S << 2) | size;
         } else if (base_opcode == 2) {
             elem_size = 2;
-            lane = (Q << 2) | (S << 1) | (size & 1);
+            lane = (Q << 2) | (S << 1) | (size >> 1);   // H index is Q:S:size<1>
         } else if (base_opcode == 4 && size == 0) {
             elem_size = 4;
             lane = (Q << 1) | S;
@@ -3539,7 +3615,7 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
             lane = (Q << 3) | (S << 2) | size;
         } else if (base_opcode == 2) {
             elem_size = 2;
-            lane = (Q << 2) | (S << 1) | (size & 1);
+            lane = (Q << 2) | (S << 1) | (size >> 1);   // H index is Q:S:size<1>
         } else if (base_opcode == 4 && size == 0) {
             elem_size = 4;
             lane = (Q << 1) | S;
@@ -4074,11 +4150,8 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
 static int gen_simd_fp(struct gen_state *state, uint32_t insn) {
     // FMOV (immediate) - scalar floating-point immediate
     // Pattern: 0b00011110 0/1 1 0 imm8 10000 Rd
-    // Mask 0xffa01fe0 ignores imm8 (bits 20-13), Rd (bits 4-0), and type (bit 22).
-    // (It used to be 0xffa07fe0, which kept imm8 bits 14-13 and let constants
-    // whose low fraction bits are set fall through to a decoder without the
-    // bit-6 inversion, so 2.25 became 0.140625.)
-    if ((insn & 0xffa01fe0) == 0x1e201000) {
+    // Mask 0xffa07fe0 ignores imm8 (bits 20-13), Rd (bits 4-0), and type (bit 22)
+    if ((insn & 0xffa07fe0) == 0x1e201000) {
         uint32_t rd = insn & 0x1f;
         bool is_double = (insn & 0x00400000) != 0;  // type bit: 1=double, 0=single
         uint8_t imm8_raw = (insn >> 13) & 0xff;
@@ -4154,32 +4227,6 @@ static int gen_simd_fp(struct gen_state *state, uint32_t insn) {
         gen(state, (unsigned long) gadget_ins_gpr_to_vec_b);
         gen(state, rd | (rn << 8) | (idx << 16));
         return 1;
-    }
-
-    // SCVTF/UCVTF/FCVTZS/FCVTZU (vector, fixed-point) - AdvSIMD shift by immediate
-    // 0 Q U 011110 immh immb opcode 1 Rn Rd; opcode 0x1c = [SU]CVTF, 0x1f = FCVTZ[SU]
-    // immh=01xx: 32-bit lanes, immh=1xxx: 64-bit lanes (Q=1); fbits = 2*esize_bits - immh:immb
-    if ((insn & 0x9f80fc00) == 0x0f00e400 || (insn & 0x9f80fc00) == 0x0f00fc00) {
-        uint32_t immh = (insn >> 19) & 0xf;
-        if (immh & 0xc) {
-            uint32_t Q = (insn >> 30) & 1;
-            uint32_t U = (insn >> 29) & 1;
-            uint32_t opcode = (insn >> 11) & 0x1f;
-            uint32_t immb = (insn >> 16) & 0x7;
-            uint32_t rd = insn & 0x1f;
-            uint32_t rn = (insn >> 5) & 0x1f;
-            uint32_t immhb = (immh << 3) | immb;
-            uint32_t esize, fbits;
-            if (immh & 0x8) { esize = 3; fbits = 128 - immhb; }
-            else            { esize = 2; fbits = 64 - immhb; }
-            if (esize == 3 && Q == 0) { gen_interrupt(state, INT_UNDEFINED); return 0; }
-            void *gadget;
-            if (opcode == 0x1c) gadget = U ? gadget_ucvtf_fixpt_vec : gadget_scvtf_fixpt_vec;
-            else                gadget = U ? gadget_fcvtzu_fixpt_vec : gadget_fcvtzs_fixpt_vec;
-            gen(state, (unsigned long) gadget);
-            gen(state, rd | (rn << 8) | (fbits << 16) | (esize << 24) | (Q << 28));
-            return 1;
-        }
     }
 
     // SHL (vector, immediate) - shift left immediate
@@ -4787,6 +4834,27 @@ static int gen_simd_fp(struct gen_state *state, uint32_t insn) {
         uint32_t rn = (insn >> 5) & 0x1f;
         gen(state, (unsigned long) gadget_mov_v_to_gpr);
         gen(state, rd | (rn << 8));
+        return 1;
+    }
+
+    // SMOV (to general) - sign-extend a vector element into a GPR
+    // Pattern: 0Q001110 000 imm5 0 01011 Rn Rd. B/H for Wd and Xd, S only for Xd.
+    if ((insn & 0xbfe0fc00) == 0x0e002c00) {
+        uint32_t Q = (insn >> 30) & 1;
+        uint32_t imm5 = (insn >> 16) & 0x1f;
+        uint32_t rn = (insn >> 5) & 0x1f;
+        uint32_t rd = insn & 0x1f;
+        int elem_size = -1;
+        if (imm5 & 0x1) elem_size = 0;
+        else if (imm5 & 0x2) elem_size = 1;
+        else if ((imm5 & 0x4) && Q) elem_size = 2;
+        if (elem_size < 0) {
+            gen_interrupt(state, INT_UNDEFINED);
+            return 0;
+        }
+        uint32_t index = imm5 >> (elem_size + 1);
+        gen(state, (unsigned long) gadget_smov_vec_to_gpr);
+        gen(state, rd | (rn << 8) | (elem_size << 16) | (index << 20) | (Q << 24));
         return 1;
     }
 
@@ -5526,7 +5594,7 @@ skip_three_different:
     // NOT/RBIT (vector) - AdvSIMD two-register misc (bytes only)
     // NOT:  0 Q 1 01110 00 10000 00101 10 Rn Rd  (U=1, size=00, opcode=0x05)
     // RBIT: 0 Q 1 01110 01 10000 00101 10 Rn Rd  (U=1, size=01, opcode=0x05)
-    if ((insn & 0xbf3ffc00) == 0x2e205800) {   // NOT (size=00)
+    if ((insn & 0xbffffc00) == 0x2e205800) {   // NOT (size=00)
         uint32_t Q = (insn >> 30) & 1;
         uint32_t rn = (insn >> 5) & 0x1f;
         uint32_t rd = insn & 0x1f;
@@ -5534,7 +5602,7 @@ skip_three_different:
         gen(state, rd | (rn << 8) | (Q << 16));
         return 1;
     }
-    if ((insn & 0xbf3ffc00) == 0x2e605800) {   // RBIT (size=01)
+    if ((insn & 0xbffffc00) == 0x2e605800) {   // RBIT (size=01)
         uint32_t Q = (insn >> 30) & 1;
         uint32_t rn = (insn >> 5) & 0x1f;
         uint32_t rd = insn & 0x1f;
@@ -5543,21 +5611,36 @@ skip_three_different:
         return 1;
     }
 
-    // FCVTL{2}/FCVTN{2}/FCVTXN{2} - AdvSIMD two-register misc widen/narrow
-    // FCVTL:  0 Q 0 01110 0 sz 10000 10111 10 Rn Rd  (opcode=0x17)
-    // FCVTN:  0 Q 0 01110 0 sz 10000 10110 10 Rn Rd  (opcode=0x16)
-    // FCVTXN: 0 Q 1 01110 1 sz 10000 10110 10 Rn Rd  (opcode=0x16, sz must be 1)
-    {
-        uint32_t base = insn & 0xbffffc00;  // keep U, size, sz, opcode; drop Q
+    // AdvSIMD vector FP lane narrow/widen: FCVTN{2}, FCVTL{2}, FCVTXN{2}
+    // Format: 0 Q U 01110 sz 10000 opcode 10 Rn Rd, opcode 0x16 (N) / 0x17 (L, XN)
+    // These are handled before the generic two-register-misc block below because
+    // that block rejects sz=1 with Q=0, which is legal for all three of these
+    // (FCVTN Vd.2s, FCVTL Vd.2d and FCVTXN Vd.2s are all Q=0 forms).
+    if ((insn & 0xbfbff800) == 0x0e216800 ||   // FCVTN{2}   (U=0, opcode 0x16)
+        (insn & 0xbfbff800) == 0x0e217800 ||   // FCVTL{2}   (U=0, opcode 0x17)
+        (insn & 0xbfbff800) == 0x2e216800) {   // FCVTXN{2}  (U=1, opcode 0x16)
+        uint32_t Q = (insn >> 30) & 1;
+        uint32_t U = (insn >> 29) & 1;
+        uint32_t opcode = (insn >> 12) & 0x1f;
+        uint32_t sz = (insn >> 22) & 1;
+        uint32_t rn = (insn >> 5) & 0x1f;
+        uint32_t rd = insn & 0x1f;
+
         void *gadget = NULL;
-        if (base == 0x0e217800 || base == 0x0e617800) gadget = gadget_fcvtl_vec;
-        else if (base == 0x0e216800 || base == 0x0e616800) gadget = gadget_fcvtn_vec;
-        else if (base == 0x2e616800) gadget = gadget_fcvtxn_vec;
+        if (opcode == 0x16 && U == 0) {
+            gadget = gadget_fcvtn_vec;
+        } else if (opcode == 0x17 && U == 0) {
+            gadget = gadget_fcvtl_vec;
+        } else if (opcode == 0x16 && U == 1) {
+            // FCVTXN only narrows double->single; sz=0 is unallocated.
+            if (sz == 0) {
+                gen_interrupt(state, INT_UNDEFINED);
+                return 0;
+            }
+            gadget = gadget_fcvtxn_vec;
+        }
+
         if (gadget) {
-            uint32_t Q = (insn >> 30) & 1;
-            uint32_t rn = (insn >> 5) & 0x1f;
-            uint32_t rd = insn & 0x1f;
-            uint32_t sz = (insn >> 22) & 1;
             gen(state, (unsigned long) gadget);
             gen(state, rd | (rn << 8) | (sz << 16) | (Q << 24));
             return 1;
@@ -5721,9 +5804,8 @@ skip_three_different:
 
     // RBIT (vector) - reverse bits in each byte
     // 0 Q 1 01110 sz 10000 00101 10 Rn Rd
-    // Mask 0xbf3ffc00 checks fixed bits, ignores Q, sz, Rn, Rd
-    // Value: sz must be 00 for .8B/.16B
-    if ((insn & 0xbf3ffc00) == 0x2e205800) {
+    // (size=01; NOT, size=00, shares the opcode and is decoded above)
+    if ((insn & 0xbffffc00) == 0x2e605800) {
         uint32_t Q = (insn >> 30) & 1;
         uint32_t rn = (insn >> 5) & 0x1f;
         uint32_t rd = insn & 0x1f;
@@ -5963,10 +6045,16 @@ skip_three_different:
     // Mask 0xff201fe0 checks fixed bits, ignores ftype, imm8, Rd
     if ((insn & 0xff201fe0) == 0x1e201000) {
         uint32_t ftype = (insn >> 22) & 3;
-        uint32_t imm8 = ((insn >> 13) & 0xff) ^ 0x40;  // bit 6 is stored inverted
+        uint32_t imm8_raw = (insn >> 13) & 0xff;
         uint32_t rd = insn & 0x1f;
         bool is_double = (ftype == 1);
 
+        // arm64_fpimm_to_bits() expects bit6 already inverted -- see the other
+        // caller in gen_simd_fp(). This path passed the raw imm8 instead, so
+        // every scalar FMOV #imm came out scaled by 8x (e.g. #0.71875 -> 11.5).
+        // V8's ieee754::cos loads its C1/C2 range-reduction constants this way,
+        // which is why cos(x) returned x+15 for |x| just under pi/4.
+        uint32_t imm8 = imm8_raw ^ 0x40;
         uint64_t fpbits = arm64_fpimm_to_bits(is_double, imm8);
 
         gen(state, (unsigned long) gadget_fmov_fp_imm);

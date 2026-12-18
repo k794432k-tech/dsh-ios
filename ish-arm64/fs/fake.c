@@ -1,4 +1,5 @@
 #include <stdarg.h>
+#include "util/verbosetrace.h"
 #include <stdio.h>
 #include <limits.h>
 #include <string.h>
@@ -403,7 +404,12 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
         if (flags & O_TRUNC_) real_flags |= O_TRUNC;
         if (flags & O_APPEND_) real_flags |= O_APPEND;
         if (flags & O_NONBLOCK_) real_flags |= O_NONBLOCK;
-        int fd_no = open(host_abs, real_flags, 0666);
+        if (flags & O_NOFOLLOW_) real_flags |= O_NOFOLLOW;
+        /* [T-ish-hook-mode] A hook-routed file has no meta.db row to hold
+         * the guest's mode, so the host file's own bits are the mode: create
+         * it with what the guest asked for (already umasked). Static bind
+         * mounts keep 0666, their mode lives in meta.db. */
+        int fd_no = open(host_abs, real_flags, via_hook ? (mode & 07777) : 0666);
         if (fd_no < 0) {
             return ERR_PTR(errno_map());
         }
@@ -431,6 +437,7 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
      * synthesize the fake inode from the host inode so operations within a
      * single fd still behave consistently. */
     if (via_hook) {
+        fd->fake_via_hook = true;
         struct stat host_stat;
         if (fstat(fd->real_fd, &host_stat) == 0)
             fd->fake_inode = (ino_t)host_stat.st_ino;
@@ -438,20 +445,45 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
             fd->fake_inode = 1;  /* non-zero so the ENOENT branch below is skipped */
         return fd;
     }
-    db_begin_write(fs);
+    // [T-ish-open-read-txn] A deferred (read) transaction does not take the
+    // WAL writer lock, so plain opens stop serializing against every other
+    // meta.db write.
+    // [T-ish-exec-fewer-meta-txns] Two things happen in that one transaction:
+    //  - O_CREAT opens look the path up here too. Shell redirections
+    //    (`>/dev/null`, `>>log`) overwhelmingly hit existing files, and
+    //    BEGIN IMMEDIATE for them took the writer lock for nothing (14% of
+    //    fs->lock waiters in the 40-way storm). Only an actual create
+    //    upgrades to a write transaction below, re-checking under it.
+    //  - the stat row is read while the lock is held anyway, so the fstat
+    //    generic_openat issues next does not need a transaction of its own.
+    db_begin_read(fs);
     fd->fake_inode = path_get_inode(fs, path);
-    if (flags & O_CREAT_) {
+    if (fd->fake_inode != 0) {
+        struct ish_stat ishstat;
+        if (inode_read_stat_if_exist(fs, fd->fake_inode, &ishstat)) {
+            fd->fake_open_stat.mode = ishstat.mode;
+            fd->fake_open_stat.uid = ishstat.uid;
+            fd->fake_open_stat.gid = ishstat.gid;
+            fd->fake_open_stat.rdev = ishstat.rdev;
+            fd->fake_open_stat.valid = true;
+        }
+    }
+    db_commit(fs);
+    if (fd->fake_inode == 0 && (flags & O_CREAT_)) {
         struct ish_stat ishstat;
         ishstat.mode = mode | S_IFREG;
         ishstat.uid = current->euid;
         ishstat.gid = current->egid;
         ishstat.rdev = 0;
+        db_begin_write(fs);
+        // Another task may have created the row between the two transactions.
+        fd->fake_inode = path_get_inode(fs, path);
         if (fd->fake_inode == 0) {
             path_create(fs, path, &ishstat);
             fd->fake_inode = path_get_inode(fs, path);
         }
+        db_commit(fs);
     }
-    db_commit(fs);
     if (fd->fake_inode == 0) {
         /* Auto-create for bind-mounted paths */
         if (is_under_bind_mount(path)) {
@@ -463,6 +495,20 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
         }
     }
     fd->ops = &fakefs_fdops;
+    // [T-ish-openat-inode-early-ref] Take the inode reference NOW, before
+    // generic_openat's fstat. With it held, an unlink racing this open finds
+    // the inode live in inode_check_orphaned and defers the metadata
+    // cleanup to our last close instead of deleting the row from under us —
+    // the invariant that inodes_lock-around-fstat in generic_openat
+    // (d57b6d26) exists for, established without holding that lock across
+    // a SQLite read. generic_openat sees fd->inode set and runs fstat
+    // unlocked. inode_get takes its own mount reference; fd->mount is set
+    // by the caller afterwards, as before.
+    fd->inode = inode_get(mount, fd->fake_inode);
+    if (fd->inode == NULL) {
+        fd_close(fd);
+        return ERR_PTR(_ENOMEM);
+    }
     return fd;
 }
 
@@ -540,16 +586,19 @@ static int fakefs_unlink(struct mount *mount, const char *path) {
     /* Auto-create entry if under bind mount so path_unlink won't die */
     if (is_under_bind_mount(path))
         bind_mount_ensure_inode(fs, mount, path);
+    /* [T-ish-bind-host-op-unlocked] On a bind mount the host call goes first,
+     * OUTSIDE fs->lock. A bind mount can be an iCloud / File Provider folder,
+     * where unlink / rename / mkdir can block for minutes (the provider waits
+     * on a sync). Holding the global meta.db lock across that froze every
+     * other guest file operation, so nothing could even exec `ps`, and the
+     * blocked task could not be killed. The metadata update follows in its
+     * own short transaction; bind-mount rows are re-created on demand
+     * (bind_mount_ensure_inode), so the brief gap between the two is benign. */
+    if (via_bind && unlink(host_abs) < 0)
+        return errno_map();
     db_begin_write(fs);
-    int err;
-    if (via_bind) {
-        if (unlink(host_abs) < 0) {
-            err = errno_map();
-            db_rollback(fs);
-            return err;
-        }
-    } else {
-        err = realfs.unlink(mount, path);
+    if (!via_bind) {
+        int err = realfs.unlink(mount, path);
         if (err < 0) {
             db_rollback(fs);
             return err;
@@ -578,16 +627,12 @@ static int fakefs_rmdir(struct mount *mount, const char *path) {
     }
     if (is_under_bind_mount(path))
         bind_mount_ensure_inode(fs, mount, path);
+    /* [T-ish-bind-host-op-unlocked] Host call first, outside fs->lock. */
+    if (via_bind && rmdir(host_abs) < 0)
+        return errno_map();
     db_begin_write(fs);
-    int err;
-    if (via_bind) {
-        if (rmdir(host_abs) < 0) {
-            err = errno_map();
-            db_rollback(fs);
-            return err;
-        }
-    } else {
-        err = realfs.rmdir(mount, path);
+    if (!via_bind) {
+        int err = realfs.rmdir(mount, path);
         if (err < 0) {
             db_rollback(fs);
             return err;
@@ -617,17 +662,23 @@ static int fakefs_rename(struct mount *mount, const char *src, const char *dst) 
         fakefs_record_change(dst, FAKEFS_CHANGE_OP_RENAME);
         return 0;
     }
+    /* [T-ish-bind-host-op-unlocked] Host call first, outside fs->lock. */
+    if (src_bind && rename(host_src, host_dst) < 0)
+        return errno_map();
     db_begin_write(fs);
+    // [T-ish-inode-orphan-pending] `update or replace` overwrites dst's
+    // paths row, so the inode dst pointed at loses its last path. Give it
+    // the treatment unlink gives — cleanup now if closed, at last close if
+    // open — instead of relying on the (now removed) unconditional cleanup
+    // at every close, which only ever caught the open case anyway. A rename
+    // onto a hard link of itself keeps the path and is left alone.
+    inode_t replaced_ino = path_get_inode(fs, dst);
+    inode_t src_ino = path_get_inode(fs, src);
     path_rename(fs, src, dst);
-    int err;
-    if (src_bind) {
-        if (rename(host_src, host_dst) < 0) {
-            err = errno_map();
-            db_rollback(fs);
-            return err;
-        }
-    } else {
-        err = realfs.rename(mount, src, dst);
+    if (replaced_ino != 0 && replaced_ino != src_ino)
+        inode_note_orphan(fs, replaced_ino);
+    if (!src_bind) {
+        int err = realfs.rename(mount, src, dst);
         if (err < 0) {
             db_rollback(fs);
             return err;
@@ -636,6 +687,8 @@ static int fakefs_rename(struct mount *mount, const char *src, const char *dst) 
     db_commit(fs);
     if (src_bind)
         fakefs_record_change(dst, FAKEFS_CHANGE_OP_RENAME);
+    if (replaced_ino != 0 && replaced_ino != src_ino)
+        inode_check_orphaned(mount, replaced_ino);
     return 0;
 }
 
@@ -721,10 +774,18 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
             return errno_map();
         }
         memset(fake_stat, 0, sizeof(*fake_stat));
+        /* Must match what fakefs_fstat gets via realfs.fstat/copy_stat, or
+         * coreutils' psame_inode(stat, fstat) sees dev mismatch and reports
+         * "file was replaced while being copied". */
+        fake_stat->dev = dev_fake_from_real(host_stat.st_dev);
         fake_stat->inode = (ino_t)host_stat.st_ino;
-        /* Pick a sensible mode: keep host's S_IFMT, default to 0644/0755. */
-        mode_t_ type = host_stat.st_mode & S_IFMT;
-        fake_stat->mode = type | (S_ISDIR(host_stat.st_mode) ? 0755 : 0644);
+        fake_stat->nlink = host_stat.st_nlink;
+        fake_stat->blksize = host_stat.st_blksize;
+        /* [T-ish-hook-mode] The host file's bits ARE the mode of a
+         * hook-routed path (no meta.db row). Forcing 0644 here dropped every
+         * chmod: `chmod +x` reached the host file, then exec read 0644 back
+         * and failed with EACCES. */
+        fake_stat->mode = host_stat.st_mode & (S_IFMT | 07777);
         fake_stat->uid = 0;
         fake_stat->gid = 0;
         fake_stat->size = host_stat.st_size;
@@ -767,12 +828,13 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
     char host_stat_path[PATH_MAX];
     if (bind_mount_translate_path(path, host_stat_path, sizeof(host_stat_path))) {
         /* For bind-mounted paths, stat the host path directly to avoid
-         * AT_SYMLINK_NOFOLLOW returning symlink stats instead of dir stats. */
+         * AT_SYMLINK_NOFOLLOW returning symlink stats instead of dir stats.
+         * [T-ish-bind-host-op-unlocked] The meta.db row is already read;
+         * release fs->lock before touching the host (File Provider paths). */
+        db_commit(fs);
         struct stat real_stat;
-        if (stat(host_stat_path, &real_stat) < 0) {
-            db_commit(fs);
+        if (stat(host_stat_path, &real_stat) < 0)
             return errno_map();
-        }
         /* Copy basic fields from real stat */
         fake_stat->size = real_stat.st_size;
         fake_stat->nlink = real_stat.st_nlink;
@@ -782,8 +844,8 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
         err = 0;
     } else {
         err = realfs.stat(mount, path, fake_stat);
+        db_commit(fs);
     }
-    db_commit(fs);
     if (err < 0)
         return err;
     fake_stat->inode = inode;
@@ -800,6 +862,29 @@ static int fakefs_fstat(struct fd *fd, struct statbuf *fake_stat) {
     int err = realfs.fstat(fd, fake_stat);
     if (err < 0)
         return err;
+    // [T-ish-hook-fd-meta] fake_inode of a hook-routed fd is the host inode.
+    // Looking it up in meta.db found whatever unrelated row happened to carry
+    // that number: a file in /var/minis/workspace whose host inode matched
+    // /dev/null's row fstat'ed as a character device and read back 0 bytes.
+    // Same answer as fakefs_stat gives for the path.
+    if (fd->fake_via_hook) {
+        fake_stat->mode &= S_IFMT | 07777;
+        fake_stat->uid = 0;
+        fake_stat->gid = 0;
+        fake_stat->rdev = 0;
+        return 0;
+    }
+    // [T-ish-exec-fewer-meta-txns] The row fakefs_open read a moment ago,
+    // consumed once (see struct fd).
+    if (fd->fake_open_stat.valid) {
+        fd->fake_open_stat.valid = false;
+        fake_stat->inode = fd->fake_inode;
+        fake_stat->mode = fd->fake_open_stat.mode;
+        fake_stat->uid = fd->fake_open_stat.uid;
+        fake_stat->gid = fd->fake_open_stat.gid;
+        fake_stat->rdev = fd->fake_open_stat.rdev;
+        return 0;
+    }
     db_begin_read(fs);
     struct ish_stat ishstat;
     if (!inode_read_stat_if_exist(fs, fd->fake_inode, &ishstat)) {
@@ -814,8 +899,7 @@ static int fakefs_fstat(struct fd *fd, struct statbuf *fake_stat) {
             char host_chk[PATH_MAX];
             bool via_hook = false;
             if (bind_mount_translate_path_ex(fd_path, host_chk, sizeof(host_chk), &via_hook) && via_hook) {
-                mode_t_ type = fake_stat->mode & S_IFMT;
-                fake_stat->mode = type | (S_ISDIR(fake_stat->mode) ? 0755 : 0644);
+                fake_stat->mode &= S_IFMT | 07777;
                 fake_stat->uid = 0;
                 fake_stat->gid = 0;
                 fake_stat->rdev = 0;
@@ -914,10 +998,15 @@ static int fakefs_fsetattr(struct fd *fd, struct attr attr) {
     /* If this fd was opened on a hook-routed path, its fake_inode is the
      * host inode and won't be in meta.db. Detect that by probing meta.db;
      * if absent, apply attr directly to the host fd. */
-    db_begin_read(fs);
+    // [T-ish-hook-fd-meta] Never probe meta.db with a host inode number: a
+    // collision made fchmod rewrite an unrelated row's mode.
     struct ish_stat ishstat;
-    bool in_meta = inode_read_stat_if_exist(fs, fd->fake_inode, &ishstat);
-    db_commit(fs);
+    bool in_meta = false;
+    if (!fd->fake_via_hook) {
+        db_begin_read(fs);
+        in_meta = inode_read_stat_if_exist(fs, fd->fake_inode, &ishstat);
+        db_commit(fs);
+    }
     if (!in_meta) {
         switch (attr.type) {
             case attr_mode:
@@ -951,16 +1040,12 @@ static int fakefs_mkdir(struct mount *mount, const char *path, mode_t_ mode) {
         fakefs_record_change(path, FAKEFS_CHANGE_OP_WRITE);
         return 0;
     }
+    /* [T-ish-bind-host-op-unlocked] Host call first, outside fs->lock. */
+    if (via_bind && mkdir(host_abs, 0777) < 0)
+        return errno_map();
     db_begin_write(fs);
-    int err;
-    if (via_bind) {
-        if (mkdir(host_abs, 0777) < 0) {
-            err = errno_map();
-            db_rollback(fs);
-            return err;
-        }
-    } else {
-        err = realfs.mkdir(mount, path, 0777);
+    if (!via_bind) {
+        int err = realfs.mkdir(mount, path, 0777);
         if (err < 0) {
             db_rollback(fs);
             return err;
@@ -1021,8 +1106,13 @@ retry:
     char entry_path[MAX_PATH + 1];
     realfs_getpath(fd, entry_path);
 
-    /* Debug: log readdir for bind-mounted paths */
-    if (strstr(entry_path, "minis") != NULL || strstr(entry_path, "Library/MinisChat") != NULL)
+    /* [T-ios-log-verbose-tier] Per-ENTRY trace, gated on the app's Verbose
+     * level. Unconditional it produced 1.68 M lines / 183 MB in one day from
+     * only 549 distinct paths — one line per directory entry, "." and ".."
+     * included. Still valuable when chasing a bind-mount bug, so it is kept
+     * behind the gate rather than deleted. */
+    if (ish_verbose_trace_enabled &&
+        (strstr(entry_path, "minis") != NULL || strstr(entry_path, "Library/MinisChat") != NULL))
         fprintf(stderr, "fakefs_readdir: getpath=\"%s\" entry=\"%s\"\n", entry_path, entry->name);
 
     if (strcmp(entry->name, "..") == 0) {
@@ -1060,6 +1150,25 @@ retry:
             goto retry;
     }
     return res;
+}
+
+/* [T-ish-hook-utime] realfs_utime resolves the guest path under the rootfs
+ * root. For a hook-routed path that walks data/var/minis/<bucket>, the app's
+ * file-browser symlink, which points at whichever session the UI showed last,
+ * not at the calling task's session: the timestamps landed on another
+ * session's file of the same name, or failed with ENOENT (shutil.copy2,
+ * `cp -p`, `touch -d`, tar extract). Go to the host path the hook chose, as
+ * open/stat/setattr already do. */
+static int fakefs_utime(struct mount *mount, const char *path, struct timespec atime, struct timespec mtime) {
+    char host_abs[PATH_MAX];
+    bool via_hook = false;
+    if (bind_mount_translate_path_ex(path, host_abs, sizeof(host_abs), &via_hook) && via_hook) {
+        struct timespec times[2] = {atime, mtime};
+        if (utimensat(AT_FDCWD, host_abs, times, 0) < 0)
+            return errno_map();
+        return 0;
+    }
+    return realfs_utime(mount, path, atime, mtime);
 }
 
 static struct fd_ops fakefs_fdops;
@@ -1382,6 +1491,7 @@ static void fakefs_inode_orphaned(struct mount *mount, ino_t inode) {
     db_begin_write(fs);
     sqlite3_bind_int64(fs->stmt.try_cleanup_inode, 1, inode);
     db_exec_reset(fs, fs->stmt.try_cleanup_inode);
+    inode_clear_orphan(fs, inode);
     db_commit(fs);
 }
 
@@ -1405,7 +1515,7 @@ const struct fs_ops fakefs = {
     .setattr = fakefs_setattr,
     .fsetattr = fakefs_fsetattr,
     .getpath = realfs_getpath,
-    .utime = realfs_utime,
+    .utime = fakefs_utime,
 
     .mkdir = fakefs_mkdir,
     .rmdir = fakefs_rmdir,

@@ -11,6 +11,7 @@
 #include "kernel/errno.h"
 #include "kernel/resource.h"
 #include "kernel/time.h"
+#include "kernel/diag.h"
 #include "fs/poll.h"
 
 #define TIMER_ABSTIME_ (1 << 0)
@@ -192,14 +193,113 @@ uint_t sys_alarm(uint_t seconds) {
     return seconds;
 }
 
+
+// [T-ish-nanosleep-uninterruptible] A guest sleep must be interruptible by a
+// guest signal.
+//
+// Both nanosleep paths used to call the HOST's nanosleep() directly. That is a
+// host-level block: iSH's signal machinery cannot reach a thread parked inside
+// it, so a SIGTERM sent to a sleeping task just sat in the pending queue until
+// the host sleep ran to completion on its own. `sleep 8` therefore always slept
+// the full 8 seconds no matter what was sent to it.
+//
+// What that broke, and why it looked like the posix-timer bug: GNU coreutils
+// `timeout` arms its deadline with timer_create (fixed separately in
+// e1d57948), then on expiry signals its child. With the timer fixed, `timeout
+// 3 sleep 8` DOES fire at 3s and does return 124 -- but the child ignored the
+// signal until its own 8s elapsed, so the observable behaviour ("the process is
+// still alive at t=7") did not change at all. Two bugs in series; fixing only
+// the first one shows no improvement, which is exactly what the field reports
+// described.
+//
+// Wait on a private condition with a timeout instead. wait_for() returns
+// _EINTR the moment a signal is pending, which is the behaviour nanosleep(2)
+// is specified to have. `rem` matters: sleep(1) and friends resume with the
+// remainder, so an interrupted sleep that reports a wrong remainder either
+// returns early or loops forever.
+static dword_t nanosleep_interruptible(struct timespec *req, addr_t rem_addr) {
+    struct timespec start;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
+        return errno_map();
+    long long req_ns = (long long) req->tv_sec * 1000000000LL + req->tv_nsec;
+
+    // Private cond/lock. Nothing ever notifies it deliberately, so the wait is
+    // meant to end by timeout or by signal.
+    cond_t sleep_cond = COND_INITIALIZER;
+    lock_t sleep_lock;
+    lock_init(&sleep_lock);
+    cond_init(&sleep_cond);
+
+    long long left_ns = req_ns;
+    int err = _ETIMEDOUT;
+    lock(&sleep_lock);
+    // Loop until the deadline is actually reached. wait_for() returns 0 for a
+    // wakeup that is neither a timeout nor a deliverable signal, and that is
+    // reachable here, not just theoretical: deliver_signal() notifies
+    // waiting_cond for EVERY signal, while is_signal_pending() masks out
+    // BLOCKED ones — so a blocked signal (a shell blocking SIGCHLD around a
+    // critical section, say) wakes this cond and reports 0. Returning success
+    // on that would silently truncate the sleep, which is exactly the bug the
+    // caller is relying on us not to have. Every other wait_for() caller in
+    // the kernel loops for the same reason (eventfd.c:32, time.c timerfd,
+    // exit.c) — this one must too.
+    //
+    // The timeout passed to wait_for is RELATIVE
+    // (pthread_cond_timedwait_relative_np on Darwin), so it has to be
+    // recomputed from the remaining time on each pass, never re-passed as the
+    // original `req`.
+    while (left_ns > 0) {
+        struct timespec wait_ts = {
+            .tv_sec = (time_t) (left_ns / 1000000000LL),
+            .tv_nsec = (long) (left_ns % 1000000000LL),
+        };
+        err = wait_for(&sleep_cond, &sleep_lock, &wait_ts);
+
+        // Re-measure BEFORE acting on the result: the _EINTR path reports
+        // `left_ns` as the remainder, so it has to reflect time actually
+        // elapsed. Breaking out first would hand back the full original
+        // duration and make an interrupted sleep restart from scratch.
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+            long long elapsed_ns = (long long) (now.tv_sec - start.tv_sec) * 1000000000LL
+                                 + (long long) (now.tv_nsec - start.tv_nsec);
+            left_ns = req_ns - elapsed_ns;
+        } else if (err != _EINTR) {
+            break;   // cannot measure progress and not interrupted; treat as complete
+        }
+
+        if (err == _EINTR)
+            break;
+        if (err == _ETIMEDOUT)
+            break;   // the deadline is what expired; done regardless of drift
+    }
+    unlock(&sleep_lock);
+    cond_destroy(&sleep_cond);
+
+    // Only an interrupted sleep reports a remainder; a completed one reports
+    // zero. Clamp: the signal can arrive after the deadline has already passed.
+    struct timespec_ rem_ts = {.sec = 0, .nsec = 0};
+    if (err == _EINTR && left_ns > 0) {
+        rem_ts.sec = left_ns / 1000000000LL;
+        rem_ts.nsec = left_ns % 1000000000LL;
+    }
+    if (rem_addr != 0 && user_put(rem_addr, rem_ts))
+        return _EFAULT;
+    return err == _EINTR ? _EINTR : 0;
+}
+
 dword_t sys_nanosleep(addr_t req_addr, addr_t rem_addr) {
     struct timespec_ req_ts;
     if (user_get(req_addr, req_ts))
         return _EFAULT;
     STRACE("nanosleep({%lld, %lld}, 0x%x", (long long)req_ts.sec, (long long)req_ts.nsec, rem_addr);
 
-    // Short-circuit for ≤1ms sleeps (common in Go runtime timer management)
-    if (req_ts.sec == 0 && req_ts.nsec <= 1000000) {
+    // Short-circuit only truly tiny sleeps (<=50us: Go's usleep(3..20) inside
+    // scheduler spin loops) into a yield. This used to be <=1ms, which turned
+    // every Go timer / sysmon back-off sleep into a spin — the twin of the
+    // futex sub-ms bug fixed in kernel/futex.c ([T-ish-futex-subms-timeout]).
+    // 50us..1ms now sleep for real through the interruptible helper below.
+    if (req_ts.sec == 0 && req_ts.nsec <= 50000) {
         sched_yield();
         if (rem_addr != 0) {
             struct timespec_ rem_ts = {.sec = 0, .nsec = 0};
@@ -212,17 +312,8 @@ dword_t sys_nanosleep(addr_t req_addr, addr_t rem_addr) {
     struct timespec req;
     req.tv_sec = req_ts.sec;
     req.tv_nsec = req_ts.nsec;
-    struct timespec rem;
-    if (nanosleep(&req, &rem) < 0)
-        return errno_map();
-    if (rem_addr != 0) {
-        struct timespec_ rem_ts;
-        rem_ts.sec = rem.tv_sec;
-        rem_ts.nsec = rem.tv_nsec;
-        if (user_put(rem_addr, rem_ts))
-            return _EFAULT;
-    }
-    return 0;
+    // [T-ish-nanosleep-uninterruptible] interruptible; see the helper above.
+    return nanosleep_interruptible(&req, rem_addr);
 }
 
 dword_t sys_clock_nanosleep(dword_t clock, dword_t flags, addr_t req_addr, addr_t rem_addr) {
@@ -255,17 +346,10 @@ dword_t sys_clock_nanosleep(dword_t clock, dword_t flags, addr_t req_addr, addr_
             return 0; // Already past the target time
     }
 
-    struct timespec rem;
-    if (nanosleep(&req, &rem) < 0)
-        return errno_map();
-    if (rem_addr != 0 && !(flags & TIMER_ABSTIME_)) {
-        struct timespec_ rem_ts;
-        rem_ts.sec = rem.tv_sec;
-        rem_ts.nsec = rem.tv_nsec;
-        if (user_put(rem_addr, rem_ts))
-            return _EFAULT;
-    }
-    return 0;
+    // [T-ish-nanosleep-uninterruptible] interruptible; see the helper above.
+    // POSIX: with TIMER_ABSTIME the remainder is NOT written back (the caller
+    // already knows the absolute deadline), so pass 0 to suppress it.
+    return nanosleep_interruptible(&req, (flags & TIMER_ABSTIME_) ? 0 : rem_addr);
 }
 
 dword_t sys_times(addr_t tbuf) {
@@ -307,6 +391,21 @@ dword_t sys_settimeofday(addr_t UNUSED(tv), addr_t UNUSED(tz)) {
 }
 
 static void posix_timer_callback(struct posix_timer *timer) {
+    // [FIX-261031-04] Record the fire (and a fire on a slot whose timer is
+    // gone) before anything else reads the slot. Observation only.
+    ish_diag_timer_fire(timer);
+    // [INV-261109-03] The slot lives inside its group, and the group is freed
+    // at reap while this timer's thread keeps running (timers are not freed
+    // when their group dies). After that the slot is freed memory, often a
+    // new group's copy of its parent's slots: firing anyway sent the
+    // parent's signal to the parent (tests/regress stale). Use the slot only
+    // while it is still this timer's live slot; the compares read, never
+    // follow, what is there.
+    if (__atomic_load_n(&timer->magic, __ATOMIC_RELAXED) != DIAG_TIMER_MAGIC ||
+            timer->timer != timer_firing()) {
+        ish_diag_timer_stale_skip(timer, timer_firing());
+        return;
+    }
     if (timer->tgroup == NULL)
         return;
     struct siginfo_ info = {
@@ -347,11 +446,23 @@ int_t sys_timer_create(dword_t clock, addr_t sigevent_addr, addr_t timer_addr) {
     }
     if (sigev.method != SIGEV_SIGNAL_ && sigev.method != SIGEV_NONE_ && sigev.method != SIGEV_THREAD_ID_)
         return _EINVAL;
+    // [FIX-261031-04] A timer that sends a signal must name one iSH has
+    // (Linux: EINVAL unless 1..SIGRTMAX; iSH's table stops at NUM_SIGS - 1).
+    // The stored number is what posix_timer_callback hands to send_signal.
+    // SIGEV_NONE sends nothing, so its number is not looked at.
+    if (sigev.method != SIGEV_NONE_ && (sigev.signo < 1 || sigev.signo >= NUM_SIGS)) {
+        ish_diag_add(DIAG_TIMER_SIGNO_REJECTED, 1);
+        return _EINVAL;
+    }
 
     if (sigev.method == SIGEV_THREAD_ID_) {
         lock(&pids_lock);
-        if (pid_get_task(sigev.tid) == NULL)
+        if (pid_get_task(sigev.tid) == NULL) {
+            // [FIX-261031-04] Used to return with pids_lock held, after which
+            // every fork, kill and wait waited for it forever.
+            unlock(&pids_lock);
             return _EINVAL;
+        }
         unlock(&pids_lock);
     }
 
@@ -376,16 +487,43 @@ int_t sys_timer_create(dword_t clock, addr_t sigevent_addr, addr_t timer_addr) {
     timer->timer = timer_new(real_clockid, (timer_callback_t) posix_timer_callback, timer);
     timer->signal = sigev.signo;
     timer->sig_value = sigev.value;
+    timer->seq = ish_diag_timer_seq_next();
+    __atomic_store_n(&timer->magic, DIAG_TIMER_MAGIC, __ATOMIC_RELAXED);
     timer->tgroup = NULL;
     if (sigev.method == SIGEV_SIGNAL_) {
         timer->tgroup = group;
-        timer->thread_pid = 0;
+        // SIGEV_SIGNAL means "signal the process". posix_timer_callback
+        // resolves its target with pid_get_task(thread_pid), and pid 0 is
+        // never a live task, so leaving this at 0 made the lookup return
+        // NULL and the callback drop the signal -- the timer armed, the
+        // clock expired, and nothing was ever delivered. Target the group
+        // leader, which is what "the process" means here.
+        timer->thread_pid = group->leader->pid;
     } else if (sigev.method == SIGEV_THREAD_ID_) {
         timer->tgroup = group;
         timer->thread_pid = group->leader->pid;
     }
+    ish_diag_timer_life(DIAG_TL_CREATE, timer, timer->timer, group, (int) timer_id, sigev.method);
     unlock(&group->lock);
+    ish_diag_add(DIAG_TIMER_CREATE, 1);
     return 0;
+}
+
+// [FIX-261031-04] The id a timer syscall was given is outside the table, or
+// (empty) names a slot with no timer: recorded, and the caller says EINVAL.
+static void timer_id_refused(dword_t timer_id, enum ish_diag_timer_call call, bool empty) {
+    ish_diag_event(DIAG_EV_TIMER_OOB, (int32_t) timer_id, call + (empty ? DIAG_TIMER_SLOT_EMPTY : 0));
+}
+
+// [INV-261109-03] fork copies posix_timers[] with the parent's struct timer
+// pointers in it, so a child's call on such a slot acts on the parent's
+// timer (timer_delete frees it under the parent). Recorded only; the call
+// goes on as before. Call with the group locked and pt->timer set.
+static void timer_note_inherited(struct posix_timer *pt, enum ish_diag_timer_call call) {
+    if (pt->timer->data == pt)
+        return;
+    ish_diag_add(DIAG_TIMER_INHERITED_OPS, 1);
+    ish_diag_timer_life(DIAG_TL_INHERITED_OP, pt, pt->timer, current->group, pt->timer_id, call);
 }
 
 int_t sys_timer_settime(dword_t timer_id, int_t flags, addr_t new_value_addr, addr_t old_value_addr) {
@@ -393,11 +531,22 @@ int_t sys_timer_settime(dword_t timer_id, int_t flags, addr_t new_value_addr, ad
     struct itimerspec_ value;
     if (user_get(new_value_addr, value))
         return _EFAULT;
-    if (timer_id > TIMERS_MAX)
+    // [FIX-261031-04] Was `> TIMERS_MAX`: id TIMERS_MAX read one past the
+    // table. And a slot with no timer was dereferenced as if it had one.
+    if (timer_id >= TIMERS_MAX) {
+        ish_diag_add(DIAG_TIMER_SETTIME_OOB, 1);
+        timer_id_refused(timer_id, DIAG_TIMER_CALL_SETTIME, false);
         return _EINVAL;
+    }
 
     lock(&current->group->lock);
     struct posix_timer *timer = &current->group->posix_timers[timer_id];
+    if (timer->timer == NULL) {
+        unlock(&current->group->lock);
+        timer_id_refused(timer_id, DIAG_TIMER_CALL_SETTIME, true);
+        return _EINVAL;
+    }
+    timer_note_inherited(timer, DIAG_TIMER_CALL_SETTIME);
     struct timer_spec spec = timer_spec_to_real(value);
     struct timer_spec old_spec;
     if (flags & TIMER_ABSTIME_) {
@@ -419,8 +568,10 @@ int_t sys_timer_settime(dword_t timer_id, int_t flags, addr_t new_value_addr, ad
 
 int_t sys_timer_gettime(dword_t timer_id, addr_t curr_value_addr) {
     STRACE("timer_gettime(%d, %#x)", timer_id, curr_value_addr);
-    if (timer_id >= TIMERS_MAX)
+    if (timer_id >= TIMERS_MAX) {
+        timer_id_refused(timer_id, DIAG_TIMER_CALL_GETTIME, false);
         return _EINVAL;
+    }
 
     lock(&current->group->lock);
     struct posix_timer *pt = &current->group->posix_timers[timer_id];
@@ -428,6 +579,7 @@ int_t sys_timer_gettime(dword_t timer_id, addr_t curr_value_addr) {
         unlock(&current->group->lock);
         return _EINVAL;
     }
+    timer_note_inherited(pt, DIAG_TIMER_CALL_GETTIME);
 
     struct timer_spec spec;
     spec.interval = pt->timer->interval;
@@ -450,8 +602,10 @@ int_t sys_timer_gettime(dword_t timer_id, addr_t curr_value_addr) {
 
 int_t sys_timer_getoverrun(dword_t timer_id) {
     STRACE("timer_getoverrun(%d)", timer_id);
-    if (timer_id >= TIMERS_MAX)
+    if (timer_id >= TIMERS_MAX) {
+        timer_id_refused(timer_id, DIAG_TIMER_CALL_GETOVERRUN, false);
         return _EINVAL;
+    }
 
     lock(&current->group->lock);
     struct posix_timer *pt = &current->group->posix_timers[timer_id];
@@ -459,21 +613,35 @@ int_t sys_timer_getoverrun(dword_t timer_id) {
         unlock(&current->group->lock);
         return _EINVAL;
     }
+    timer_note_inherited(pt, DIAG_TIMER_CALL_GETOVERRUN);
     unlock(&current->group->lock);
     return 0;
 }
 
 int_t sys_timer_delete(dword_t timer_id) {
     STRACE("timer_delete(%d)\n", timer_id);
+    // [FIX-261031-04] The id indexed posix_timers[] with no bound at all: a
+    // guest could read, then free and NULL out, a word of any host memory
+    // past the group.
+    if (timer_id >= TIMERS_MAX) {
+        ish_diag_add(DIAG_TIMER_DELETE_OOB, 1);
+        timer_id_refused(timer_id, DIAG_TIMER_CALL_DELETE, false);
+        return _EINVAL;
+    }
     lock(&current->group->lock);
     struct posix_timer *timer = &current->group->posix_timers[timer_id];
     if (timer->timer == NULL) {
         unlock(&current->group->lock);
+        timer_id_refused(timer_id, DIAG_TIMER_CALL_DELETE, true);
         return _EINVAL;
     }
+    timer_note_inherited(timer, DIAG_TIMER_CALL_DELETE);
+    ish_diag_timer_life(DIAG_TL_DELETE, timer, timer->timer, current->group, (int) timer_id, 0);
+    __atomic_store_n(&timer->magic, 0, __ATOMIC_RELAXED);
     timer_free(timer->timer);
     timer->timer = NULL;
     unlock(&current->group->lock);
+    ish_diag_add(DIAG_TIMER_DELETE, 1);
     return 0;
 }
 
