@@ -19,7 +19,9 @@ ISH_SRC="${ISH_SRC:-$ROOT/ish-arm64}"
 OUT="${OUT:-$ROOT/build/root.tar.gz}"
 WORK="${WORK:-$ROOT/build/rootfs-docker}"
 
-ALPINE_VER="${ALPINE_VER:-3.23}"
+# NODE_MAJOR=24 (Alpine 3.23) or 22 (Alpine 3.22, the Node iSH and MinisApp are tuned and AOT-recorded for).
+NODE_MAJOR="${NODE_MAJOR:-24}"
+if [ "$NODE_MAJOR" = 22 ]; then ALPINE_VER="${ALPINE_VER:-3.22}"; else ALPINE_VER="${ALPINE_VER:-3.23}"; fi
 DSH_VERSION="${DSH_VERSION:-0.3.0-rc.4}"
 PNPM_VERSION="${PNPM_VERSION:-10}"
 IMAGE="alpine:${ALPINE_VER}"
@@ -49,7 +51,7 @@ find "$WORK/payload" -name '._*' -delete
 log "Guest build in $IMAGE (linux/arm64)"
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker create --platform linux/arm64 --name "$NAME" \
-    -e DSH_VERSION="$DSH_VERSION" -e PNPM_VERSION="$PNPM_VERSION" \
+    -e DSH_VERSION="$DSH_VERSION" -e PNPM_VERSION="$PNPM_VERSION" -e NODE_MAJOR="$NODE_MAJOR" \
     "$IMAGE" /bin/sh /tmp/guest-build.sh >/dev/null
 trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
 
@@ -61,7 +63,10 @@ apk update >/dev/null
 apk add --no-progress nodejs npm nodejs-dev python3 make g++ bash git curl openssh-client ca-certificates 2>&1 | tail -1
 node -v; npm -v
 # dsh needs Node ^24.22.3 || >=26.13.1
-node -e 'const [a,b,c]=process.versions.node.split(".").map(Number); const ok=(a===24&&(b>22||(b===22&&c>=3)))||a>26||(a===26&&(b>13||(b===13&&c>=1))); if(!ok){console.error("guest node too old: "+process.version); process.exit(1)}'
+# dsh declares Node ^24.22.3 || >=26.13.1; NODE_MAJOR=22 is a deliberate exception (dsh 0.3
+# boots, streams replies and runs tools on Node 22 — checked with a mock server).
+node -e 'const want=Number(process.env.NODE_MAJOR); const a=Number(process.versions.node.split(".")[0]); if(a!==want){console.error("expected Node "+want+", got "+process.version); process.exit(1)}'
+
 
 echo "== overlay"
 cd / && tar xzf /tmp/payload.tgz

@@ -19,6 +19,11 @@ on:
         description: "@deepseek-ai/dsh version for the guest image"
         type: string
         default: 0.3.0-rc.4
+      node_major:
+        description: "Guest Node.js major version (22 = Alpine 3.22, what iSH/Minis are tuned for; 24 = Alpine 3.23, what dsh 0.3 declares)"
+        type: choice
+        options: ["24", "22"]
+        default: "24"
       runner:
         description: "macOS runner image (try another one if the job sits in the queue)"
         type: choice
@@ -44,6 +49,7 @@ jobs:
     timeout-minutes: 60
     env:
       DSH_VERSION: ${{ inputs.dsh_version || '0.3.0-rc.4' }}
+      NODE_MAJOR: ${{ inputs.node_major || '24' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -195,10 +201,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
-          name: DSH iOS ${{ inputs.release_tag || github.ref_name }} (dsh ${{ env.DSH_VERSION }})
+          name: DSH iOS ${{ inputs.release_tag || github.ref_name }} (dsh ${{ env.DSH_VERSION }}, Node ${{ inputs.node_major || '24' }})
+          prerelease: ${{ inputs.node_major == '22' }}
           body: |
             Unsigned IPA. Sign it when installing (全能签 / Sideloadly / AltStore).
-            Guest: Alpine 3.23 · Node 24 · @deepseek-ai/dsh ${{ env.DSH_VERSION }} · pnpm (plugin manager).
+            Guest: Node ${{ inputs.node_major || '24' }} · @deepseek-ai/dsh ${{ env.DSH_VERSION }} · pnpm (plugin manager).
           files: |
             build/DSH-unsigned.ipa
             build/DSH-unsigned.ipa.sha256
