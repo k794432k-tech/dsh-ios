@@ -79,10 +79,35 @@
     dispatch(opts, handler) {
       const { http, https, agents } = lazy();
       let done = false;
+      // undici 7 (Node 24) hands dispatchers the new handler API
+      // (onRequestStart / onResponseStart / onResponseData / onResponseEnd /
+      // onResponseError, all taking a controller first); undici 6 (Node 22) and
+      // bundled older copies use onConnect / onHeaders / onData / onComplete /
+      // onError. Support both. (DSH iOS)
+      const legacy = typeof handler.onHeaders === "function";
+      let res = null;
+      let req = null;
+      let paused = false;
+      let aborted = false;
+      const controller = {
+        abort(reason) { if (aborted) return; aborted = true; const e = reason || new Error("aborted"); fail(e); if (req) req.destroy(e); },
+        pause() { paused = true; if (res) res.pause(); },
+        resume() { paused = false; if (res) res.resume(); },
+        get aborted() { return aborted; },
+        get paused() { return paused; },
+        get reason() { return null; },
+        // undici 8's fetch reads the response headers from here, not from the
+        // headers argument, whenever this is an array.
+        get rawHeaders() { return res ? toBuffers(res.rawHeaders) : undefined; },
+        get rawTrailers() { return res && res.rawTrailers ? toBuffers(res.rawTrailers) : undefined; },
+      };
       const fail = (err) => {
         if (done) return;
         done = true;
-        try { handler.onError(err); } catch {}
+        try {
+          if (typeof handler.onResponseError === "function") handler.onResponseError(controller, err);
+          else if (typeof handler.onError === "function") handler.onError(err);
+        } catch {}
       };
       try {
         if (opts.method === "CONNECT") {
@@ -96,7 +121,7 @@
           headers.connection = "upgrade";
           headers.upgrade = opts.upgrade;
         }
-        const req = mod.request({
+        req = mod.request({
           protocol: origin.protocol,
           hostname: origin.hostname.replace(/^\[|\]$/g, ""),
           port: origin.port || undefined,
@@ -107,7 +132,8 @@
           servername: opts.servername || undefined,
         });
         const abort = (err) => { fail(err || new Error("aborted")); req.destroy(err); };
-        if (handler.onConnect) handler.onConnect(abort);
+        if (typeof handler.onRequestStart === "function") handler.onRequestStart(controller, {});
+        else if (typeof handler.onConnect === "function") handler.onConnect(abort);
         if (done) { req.destroy(); return true; }
 
         // undici's defaults: headersTimeout and bodyTimeout of 300 s without data
@@ -123,29 +149,37 @@
           if (handler.onUpgrade) {
             handler.onUpgrade(res.statusCode, toBuffers(res.rawHeaders), socket);
           } else if (handler.onRequestUpgrade) {
-            handler.onRequestUpgrade({ abort: (e) => socket.destroy(e) }, res.statusCode, res.headers, socket);
+            handler.onRequestUpgrade(controller, res.statusCode, res.headers, socket);
           } else {
             socket.destroy();
           }
         });
-        req.on("response", (res) => {
+        req.on("response", (response) => {
+          res = response;
           if (done) return res.destroy();
           if (opts.upgrade) {
             res.resume();
             return fail(Object.assign(new Error("undici-http-dispatcher: upgrade refused, status " + res.statusCode), { code: "UND_ERR_SOCKET" }));
           }
           if (handler.onResponseStarted) handler.onResponseStarted();
-          const resume = () => res.resume();
-          const cont = handler.onHeaders(res.statusCode, toBuffers(res.rawHeaders), resume, res.statusMessage || "");
-          if (cont === false) res.pause();
+          if (legacy) {
+            const resume = () => res.resume();
+            const cont = handler.onHeaders(res.statusCode, toBuffers(res.rawHeaders), resume, res.statusMessage || "");
+            if (cont === false) res.pause();
+          } else {
+            handler.onResponseStart(controller, res.statusCode, res.headers, res.statusMessage || "");
+            if (paused) res.pause();
+          }
           res.on("data", (chunk) => {
             if (done) return;
-            if (handler.onData(chunk) === false) res.pause();
+            if (legacy) { if (handler.onData(chunk) === false) res.pause(); }
+            else { handler.onResponseData(controller, chunk); if (paused) res.pause(); }
           });
           res.on("end", () => {
             if (done) return;
             done = true;
-            handler.onComplete(toBuffers(res.rawTrailers || []));
+            if (legacy) handler.onComplete(toBuffers(res.rawTrailers || []));
+            else handler.onResponseEnd(controller, res.trailers || {});
           });
           res.on("error", fail);
           res.on("aborted", () => fail(new Error("response aborted")));
