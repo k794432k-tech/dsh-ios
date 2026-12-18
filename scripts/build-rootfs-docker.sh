@@ -74,6 +74,12 @@ npm install --no-audit --no-fund --ignore-scripts "@deepseek-ai/dsh@${DSH_VERSIO
 # The glibc sharp build cannot load on Alpine, and the wasm fallback cannot
 # run under the guest's jitless Node: keep only the musl/arm64 pair.
 rm -rf node_modules/@img/sharp-linux-arm64 node_modules/@img/sharp-libvips-linux-arm64 node_modules/@img/sharp-wasm32
+# koffi (FFI) crashes the emulated node: dsh's subprocess layer probes
+# dlopen(NULL)+execve through it on Linux, and the call lands on a bogus
+# address inside iSH (SIGILL, pc=0x69850 from koffi.node). Every koffi user in
+# dsh either targets Windows or treats a failed require as "native path
+# unavailable" and falls back to child_process, so leaving koffi out is safe.
+rm -rf node_modules/koffi node_modules/@koromix
 rm -rf /usr/local/lib/node_modules/@deepseek-ai /usr/local/lib/node_modules/node-pty
 mkdir -p /usr/local/lib/node_modules
 cp -a node_modules/. /usr/local/lib/node_modules/
