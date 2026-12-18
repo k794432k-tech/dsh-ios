@@ -388,6 +388,29 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
         case SIGNAL_KILL:
             unlock(&sighand->lock); // do_exit must be called without this lock
 #ifdef GUEST_ARM64
+            // DSH iOS: leave a record of every fatal synchronous signal in the
+            // kernel log (readable with dmesg; dsh-serve prints it after a
+            // crash) — pc, the instruction word there, and the memory map, so
+            // the faulting library and instruction can be identified.
+            if (sig == SIGILL_ || sig == SIGSEGV_ || sig == SIGBUS_ || sig == SIGTRAP_ || sig == SIGABRT_ || sig == SIGFPE_) {
+                struct cpu_state *dcpu = &current->cpu;
+                uint32_t dinsn = 0;
+                for (int di = 0; di < 4; di++) {
+                    uint8_t b;
+                    if (user_get(dcpu->pc + di, b)) { dinsn = 0xffffffff; break; }
+                    dinsn |= (uint32_t) b << (di * 8);
+                }
+                printk("DSHCRASH sig=%d pid=%d comm=%s pc=0x%llx insn=0x%08x lr=0x%llx sp=0x%llx fault=0x%llx\n",
+                       sig, current->pid, current->comm,
+                       (unsigned long long) dcpu->pc, dinsn,
+                       (unsigned long long) dcpu->regs[30],
+                       (unsigned long long) dcpu->sp,
+                       (unsigned long long) dcpu->segfault_addr);
+                extern void dump_maps(void);
+                printk("DSHCRASH maps begin\n");
+                dump_maps();
+                printk("DSHCRASH maps end\n");
+            }
             // V8's IMMEDIATE_CRASH() uses BRK #0 on ARM64 (delivers SIGTRAP).
             // Generic recovery: unwind the current function frame and return 0
             // to the caller. This lets V8 continue past non-fatal CHECKs.

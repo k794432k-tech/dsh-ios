@@ -44,7 +44,26 @@ cd "$DSH_WORKSPACE"
 # launcher does not know; --host/--port and everything after go to the web app.
 # --expose-internals: cordis-plugin-hmr needs Node internals; the prebuilt
 # node-addon-require-builtin shim has no musl build, so use the flag instead.
-exec node --expose-internals \
+node --expose-internals \
     /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js \
     --profile web --patch /usr/local/share/dsh/ios.patch.yml \
-    --host 127.0.0.1 --port "$PORT" --no-open "$@"
+    --host 127.0.0.1 --port "$PORT" --no-open "$@" &
+child=$!
+# The app stops the server with SIGTERM/SIGINT; pass it on to node.
+trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
+wait "$child"; code=$?
+# wait returns early when a trapped signal arrives; wait again for the real status.
+while kill -0 "$child" 2>/dev/null; do wait "$child"; code=$?; done
+
+# A crash (killed by a signal): copy the emulator's crash record into the
+# server log, so it can be read in the app without opening the terminal.
+if [ "$code" -gt 128 ]; then
+    echo "[dsh-serve] node exited with status $code (signal $((code - 128)))"
+    dmesg 2>/dev/null | awk '
+        /DSHCRASH sig=/ { buf = ""; keep = 1 }
+        keep { buf = buf $0 "\n" }
+        /DSHCRASH maps end/ { keep = 0; last = buf }
+        END { printf "%s", (last != "" ? last : buf) }' |
+        grep -v -E "^\s*$" | awk '/DSHCRASH sig=/ || /r-xp|r-x/ || /DSHCRASH maps/' | head -n 120
+fi
+exit "$code"
