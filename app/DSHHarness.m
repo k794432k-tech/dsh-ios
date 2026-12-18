@@ -319,6 +319,30 @@ NSString *DSHHarnessStateName(DSHHarnessState state) {
         [NSUserDefaults.standardUserDefaults removeObjectForKey:kRecentFailuresKey];
 }
 
+- (void)probeAlive:(NSURL *)url started:(NSDate *)started generation:(NSUInteger)generation done:(void (^)(BOOL))done {
+    __weak typeof(self) weakSelf = self;
+    [DSHReadinessProbe checkURL:url timeout:10 completion:^(BOOL ok) {
+        typeof(self) self = weakSelf;
+        if (self == nil) { done(NO); return; }
+        NSTimeInterval waited = -started.timeIntervalSinceNow;
+        if (ok) {
+            if (waited > 2)
+                [self.log append:[NSString stringWithFormat:@"[dsh-ios] foreground: server answered after %.1fs", waited]];
+            done(YES);
+            return;
+        }
+        BOOL processAlive = self.guestPid > 0 && generation == self.launchGeneration;
+        if (processAlive && waited < 180) {
+            [self.log append:[NSString stringWithFormat:@"[dsh-ios] foreground: server still waking (%.0fs), waiting", waited]];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) (1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf probeAlive:url started:started generation:generation done:done];
+            });
+            return;
+        }
+        done(NO);
+    }];
+}
+
 - (void)verifyAliveWithCompletion:(void (^)(BOOL))completion {
     if (self.state != DSHHarnessStateReady || self.baseURL == nil) {
         if (completion) completion(NO);
@@ -335,14 +359,11 @@ NSString *DSHHarnessStateName(DSHHarnessState state) {
     NSUInteger generation = self.launchGeneration;
     NSURL *url = self.baseURL;
     __weak typeof(self) weakSelf = self;
-    // 从挂起中恢复时，模拟器里的服务要先"醒过来"，第一次探测常常超时。
-    // 先连探两次（每次 20 秒），都失败才重启，避免白白多等 45 秒。
+    // 从挂起中恢复时，模拟器里的服务要先"醒过来"，可能要几十秒才响应。
+    // 进程还活着（没收到退出通知）就一直等，最多 3 分钟；重启要再等 40 多秒、
+    // 还会丢掉内存里的状态，几乎总是更慢。进程真退出了由退出通知负责重启。
     void (^check)(void (^)(BOOL)) = ^(void (^done)(BOOL)) {
-        [DSHReadinessProbe checkURL:url timeout:20 completion:^(BOOL first) {
-            if (first) { done(YES); return; }
-            [weakSelf.log append:@"[dsh-ios] health check slow; probing again"];
-            [DSHReadinessProbe checkURL:url timeout:20 completion:done];
-        }];
+        [weakSelf probeAlive:url started:NSDate.date generation:generation done:done];
     };
     check(^(BOOL alive) {
         typeof(self) self = weakSelf;
